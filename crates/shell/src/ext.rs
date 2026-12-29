@@ -109,7 +109,7 @@ impl App {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.st.ext.transfer_alias = if s.transfer_device_name.trim().is_empty() {
-            "Veyntic PC".into()
+            veyntic_ext::transfer::default_device_name()
         } else {
             s.transfer_device_name.clone()
         };
@@ -906,17 +906,21 @@ impl App {
                 self.dirty |= topic::VIEW | topic::EDIT;
             }
             Field::TransferAlias => {
-                if !text.is_empty() {
-                    self.ext_rt.settings.transfer_device_name = text.clone();
-                    self.ext_rt.save_settings();
-                    self.st.ext.transfer_alias = text;
-                    let tcfg = self.build_transfer_config();
-                    if let Ok(mut t) = self.ext_rt.transfer.lock() {
-                        t.update_config(tcfg);
-                    }
-                    self.set_field(None);
-                    self.dirty |= topic::VIEW;
+                let trimmed = text.trim().to_string();
+                self.ext_rt.settings.transfer_device_name = trimmed.clone();
+                self.ext_rt.save_settings();
+                self.st.ext.transfer_alias = if trimmed.is_empty() {
+                    veyntic_ext::transfer::default_device_name()
+                } else {
+                    trimmed
+                };
+                self.st.drafts.insert(Field::TransferAlias, TextBox::new(&self.st.ext.transfer_alias));
+                let tcfg = self.build_transfer_config();
+                if let Ok(mut t) = self.ext_rt.transfer.lock() {
+                    t.update_config(tcfg);
                 }
+                self.set_field(None);
+                self.dirty |= topic::VIEW | topic::EDIT;
             }
             Field::TransferText => {
                 if !text.is_empty() {

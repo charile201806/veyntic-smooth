@@ -94,7 +94,7 @@ impl WebDropServer {
     /// 啟動跨裝置快傳（`port` 傳 `45877` 失敗時自動退避鄰近埠；傳 `0` 由系統分配可用埠）
     pub fn start(port: u16, initial_files: Vec<PathBuf>) -> Result<Self, String> {
         let default_dir = default_receive_dir();
-        Self::start_with_options(port, "Veyntic PC".to_string(), default_dir, initial_files)
+        Self::start_with_options(port, super::default_device_name(), default_dir, initial_files)
     }
 
     /// 完整選項啟動 Web Drop
@@ -129,9 +129,9 @@ impl WebDropServer {
         let state = Arc::new(Mutex::new(WebDropState {
             pairing_code: pairing_code.clone(),
             device_name: if device_name.trim().is_empty() {
-                "Veyntic PC".to_string()
+                super::default_device_name()
             } else {
-                device_name
+                device_name.trim().to_string()
             },
             receive_dir,
             convert_heic_to_jpg: true,
@@ -206,6 +206,18 @@ impl WebDropServer {
     pub fn set_receive_dir(&self, dir: PathBuf) {
         if let Ok(mut guard) = self.state.lock() {
             guard.receive_dir = dir;
+        }
+    }
+
+    /// 更新 Web Drop 顯示的電腦名稱（留空時自動回復預設電腦名稱）
+    pub fn set_device_name(&self, device_name: String) {
+        let resolved = if device_name.trim().is_empty() {
+            super::default_device_name()
+        } else {
+            device_name.trim().to_string()
+        };
+        if let Ok(mut guard) = self.state.lock() {
+            guard.device_name = resolved;
         }
     }
 
@@ -732,7 +744,7 @@ fn handle_client(
     let (expected_code, device_name) = state
         .lock()
         .map(|g| (g.pairing_code.clone(), g.device_name.clone()))
-        .unwrap_or_else(|_| (String::new(), "Veyntic PC".to_string()));
+        .unwrap_or_else(|_| (String::new(), super::default_device_name()));
 
     let provided_code = req
         .query

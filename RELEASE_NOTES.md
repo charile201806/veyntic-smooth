@@ -1,19 +1,23 @@
-# Veyntic v3.7.4 發行說明
+# Veyntic v3.7.5 發行說明
 
-**版本**：`v3.7.4`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
+**版本**：`v3.7.5`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
 
 ---
 
-## v3.7.4 新功能與修復
+## v3.7.5 新功能與體驗升級
 
-1. **執行檔正式內嵌 7 尺寸高解析度 Veyntic 專屬圖示與 Manifest**
-   - 新增官方 7 尺寸 PNG-in-ICO 資產（16／24／32／48／64／128／256px）`crates/shell/res/veyntic.ico`。
-   - 於 `build.rs` 實作零外部依賴的純 Rust Win32 x64 COFF `.rsrc` 嵌入器（即使未安裝 `rc.exe`／`windres.exe` 亦能直接由 `ld.lld` 連結），讓 `Veyntic.exe` 在 Windows 開始功能表、搜尋結果、檔案總管、工作管理員與捷徑皆顯示高解析度 Veyntic 專屬圖示。
-2. **「背景執行中」區塊首位顯示 Veyntic 系統匣圖示**
-   - 在快速設定的「背景執行中」區塊首位常駐顯示 Veyntic 專屬圖示，滑鼠懸停顯示版本與提示，**左鍵開啟設定、右鍵直接叫出 Veyntic 工作列選單**。
+1. **獨立「搜尋」區塊島嶼（`Island::Search`）**
+   - 工作列新增獨立的圓角膠囊「搜尋」區塊（放大鏡圖示＋搜尋提示文字），可在「**設定 → 島嶼 → 搜尋**」自由開啟並擺放至左／中／右側或直接拖曳排序；點擊即刻開啟搜尋並聚焦輸入框。
+2. **修正選單彈出位置反直覺（點擊處正上方就地展開）**
+   - 修正開始／搜尋選單先前會借用中間動態島（`Pill`）展開導致「點在這裡、卻從別的地方長出來」的問題；現在點擊開始按鈕或獨立搜尋區塊時，選單一律直接從點擊來源正上方就地展開，且不會擠動工作列。
+3. **跨裝置快傳 LocalSend 多台電腦自動辨識與即時自訂名稱**
+   - LocalSend 與 Web Drop 預設顯示名稱不再全部寫死為 `Veyntic PC`，改為自動帶入系統主機名稱 **`Veyntic (<電腦名稱>)`**，讓多台安裝 Veyntic 的電腦一眼就能區分。
+   - 支援在「**設定 → Veyntic → 跨裝置快傳偏好 → 區網裝置顯示名稱**」自訂暱稱（按 Enter 即時熱更新並重發區網廣播，清空可自動還原電腦名稱），並在主面板工具頁直接顯示目前廣播名稱。
 
 ## 完整包含先前所有更新
+
+- 執行檔內嵌 7 尺寸高解析度 Veyntic 專屬圖示與 Manifest，並於快速設定「背景執行中」首位顯示 Veyntic 系統匣圖示。
 
 - 螢幕底緣 2px 無縫遮色層（消除 Chromium／Antigravity 淺色白線且不影響 `ABS_AUTOHIDE`）。
 - 「大小」滑桿與主選單／彈出面板縮放解耦（選單永遠保持原生 100% DPI 清晰不變小）。

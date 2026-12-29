@@ -25,10 +25,23 @@ pub use webdrop::{
     WebDropServer, WebShareItem, WebShareKind, DEFAULT_WEBDROP_PORT,
 };
 
+/// 取得跨裝置快傳預設顯示名稱：自動帶入本機電腦名稱 `Veyntic (<主機名稱>)`，避免多台電腦同時顯示相同名稱無法區分。
+pub fn default_device_name() -> String {
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default();
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        "Veyntic PC".to_string()
+    } else {
+        format!("Veyntic ({})", trimmed)
+    }
+}
+
 /// 跨裝置快傳啟動設定
 #[derive(Debug, Clone)]
 pub struct TransferConfig {
-    /// 區網顯示的裝置名稱（絕不可寫死個人姓名，預設為 "Veyntic PC"）
+    /// 區網顯示的裝置名稱（絕不可寫死個人姓名，預設自動帶入系統主機名稱 `Veyntic (<電腦名稱>)`）
     pub device_name: String,
     /// 收檔資料夾路徑
     pub receive_dir: PathBuf,
@@ -48,7 +61,7 @@ impl Default for TransferConfig {
             .map(|p| PathBuf::from(p).join("Downloads").join("VeynticDrop"))
             .unwrap_or_else(|_| std::env::temp_dir().join("VeynticDrop"));
         Self {
-            device_name: "Veyntic PC".to_string(),
+            device_name: default_device_name(),
             receive_dir,
             webdrop_port: DEFAULT_WEBDROP_PORT,
             localsend_port: LOCALSEND_DEFAULT_PORT,
@@ -148,10 +161,12 @@ impl TransferManager {
     /// 更新設定（如收檔資料夾、裝置顯示名稱與 HEIC 自動轉 JPG 選項）
     pub fn update_config(&mut self, config: TransferConfig) {
         if let Some(ref wd) = self.webdrop {
+            wd.set_device_name(config.device_name.clone());
             wd.set_receive_dir(config.receive_dir.clone());
             wd.set_convert_heic_to_jpg(config.convert_heic_to_jpg);
         }
         if let Some(ref ls) = self.localsend {
+            ls.set_device_name(config.device_name.clone());
             ls.set_receive_dir(config.receive_dir.clone());
             ls.set_convert_heic_to_jpg(config.convert_heic_to_jpg);
         }
@@ -337,5 +352,32 @@ impl TransferManager {
 impl Drop for TransferManager {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_device_name_includes_host_when_available() {
+        let name = default_device_name();
+        assert!(name.starts_with("Veyntic"));
+        if let Ok(host) = std::env::var("COMPUTERNAME") {
+            let trimmed = host.trim();
+            if !trimmed.is_empty() {
+                assert_eq!(name, format!("Veyntic ({})", trimmed));
+            }
+        }
+    }
+
+    #[test]
+    fn localsend_updates_device_name_live() {
+        let dir = std::env::temp_dir().join("veyntic_ls_rename_test");
+        let mut ls = LocalSendService::start(0, String::new(), dir, false, false).unwrap();
+        ls.set_device_name("工作用筆電".to_string());
+        // 清空時應自動回復為系統電腦預設名稱
+        ls.set_device_name("   ".to_string());
+        ls.stop();
     }
 }

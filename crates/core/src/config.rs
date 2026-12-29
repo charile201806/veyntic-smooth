@@ -112,6 +112,7 @@ pub enum Island {
     Status,
     Pill,
     Apps,
+    Search,
     Memory,
     Cpu,
     Disk,
@@ -129,6 +130,7 @@ impl Island {
         Island::Status,
         Island::Pill,
         Island::Apps,
+        Island::Search,
         Island::Memory,
         Island::Cpu,
         Island::Disk,
@@ -428,15 +430,20 @@ impl Bar {
         }
         use Island::*;
         let is = |i: &Island| self.zone(*i).is_some();
-        let widgets = || self.islands().filter(|i| !i.fixed() && !matches!(i, Tray | ShowDesktop));
+        let widgets = || self.islands().filter(|i| !i.fixed() && !matches!(i, Tray | ShowDesktop | Search));
         let status = [Tray, Status].into_iter().filter(is);
         (self.left, self.order, self.right) = match to {
             Layout::Middle => {
                 // As at the beginning: the limits come after the apps, all the others before the clock.
-                let row = widgets().filter(|i| *i != Ai).chain(status).chain([Pill, Apps]).chain(widgets().filter(|i| *i == Ai));
+                let row = widgets()
+                    .filter(|i| *i != Ai)
+                    .chain(status)
+                    .chain([Pill, Apps])
+                    .chain([Search].into_iter().filter(is))
+                    .chain(widgets().filter(|i| *i == Ai));
                 (vec![], row.collect(), [ShowDesktop].into_iter().filter(is).collect())
             }
-            Layout::Windows => (vec![Apps], vec![Pill], widgets().chain(status).chain([ShowDesktop]).collect()),
+            Layout::Windows => ([Apps, Search].into_iter().filter(is).collect(), vec![Pill], widgets().chain(status).chain([ShowDesktop]).collect()),
         };
     }
     /// The islands of the beginning in their places. What was pinned to the bar stays pinned.

@@ -48,7 +48,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         }
         // Too tight: apps matter more than the widgets, and those furthest from the pill go first. What only is to be
         // clicked goes after all that is to be read.
-        let rank = |i: Island| (!matches!(i, Island::Tray | Island::ShowDesktop), from_pill(i));
+        let rank = |i: Island| (!matches!(i, Island::Tray | Island::ShowDesktop | Island::Search), from_pill(i));
         let Some(out) = items.iter().map(|i| i.kind).filter(|i| !i.fixed()).max_by_key(|i| rank(*i)) else { break };
         items.retain(|i| i.kind != out);
     }
@@ -96,6 +96,20 @@ pub fn room(st: &State, ctx: Ctx) -> f32 {
 }
 /// What a panel belongs to: opening one closes the one before, which can move its island.
 pub fn anchored(what: &What, from: Rect, places: &[(Island, Rect)]) -> Rect {
+    if *what == What::Start {
+        // 從獨立搜尋區塊開啟時，始終對齊搜尋區塊歸位後的位置；從開始按鈕開啟時，對齊 Apps 島嶼左側的開始按鈕。
+        if from.w >= 80.0 {
+            if let Some((_, r)) = places.iter().find(|p| p.0 == Island::Search) {
+                return *r;
+            }
+        }
+        if from.w > 0.0 && from.w < 80.0 {
+            if let Some((_, r)) = places.iter().find(|p| p.0 == Island::Apps) {
+                return rect(r.x + 5.0, r.y, bar::SLOT, r.h);
+            }
+        }
+        return from;
+    }
     let island = match what {
         What::Weather => Island::Status,
         // The rest of the apps opens at its button, not at the island.

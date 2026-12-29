@@ -123,9 +123,9 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
     );
     row2.cut_right(6.0);
     let peer_info = if e.transfer_running {
-        format!("區網 LocalSend：{} 台裝置在線", e.transfer_peers.len())
+        format!("LocalSend（{}）· {} 台在線", e.transfer_alias, e.transfer_peers.len())
     } else {
-        "區網 LocalSend：啟動後自動探索".into()
+        format!("LocalSend（{}）· 啟動後自動探索", e.transfer_alias)
     };
     ui.text(&peer_info, row2, 11.5, 400, c.dim);
     r.cut_top(6.0);

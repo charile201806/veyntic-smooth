@@ -152,6 +152,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Github => w("GitHub"),
         Island::ScreenTime => w("Screen time"),
         Island::Wallpaper => w("Wallpaper"),
+        Island::Search => Some((tr("Search").to_string(), Act::Toggle(What::Start))),
         Island::ShowDesktop => Some((super::settings::island_name(i).into(), Act::ShowDesktop)),
         Island::Status | Island::Apps | Island::Tray => None,
     }
@@ -344,6 +345,20 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
+        Island::Search => {
+            // 獨立搜尋膠囊區塊：左側放大鏡圖示＋搜尋提示文字，保留類似 Windows 11 搜尋框的視覺寬度
+            f.gap(13.0);
+            f.icon(g::SEARCH, 15.0, c.text);
+            f.gap(7.0);
+            f.text(tr("Search"), 13.5, 400, c.dim);
+            let min_w = 136.0;
+            if f.x + 14.0 < min_w {
+                f.gap(min_w - f.x);
+            } else {
+                f.gap(16.0);
+            }
+            return;
+        }
         Island::Status => {
             f.gap(6.0);
             let chunk = |f: &mut Flow, label: &str, detail: String, tip: Option<String>, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -970,6 +985,7 @@ mod tests {
         use super::*;
         let st = State::new(Default::default(), plain());
         assert!(matches!(whole(&st, Island::ShowDesktop), Some((_, Act::ShowDesktop))));
+        assert!(matches!(whole(&st, Island::Search), Some((_, Act::Toggle(What::Start)))));
     }
 
     #[test]

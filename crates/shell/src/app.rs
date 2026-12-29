@@ -2126,12 +2126,29 @@ impl App {
         let island = match &what {
             What::Widget(i) => *i,
             What::Weather | What::Quick(_) => Island::Status,
-            What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
+            What::Start => {
+                if self.screen(monitor).is_some_and(|s| s.island(Island::Search).is_some()) {
+                    Island::Search
+                } else {
+                    Island::Apps
+                }
+            }
             What::Windows(_) => Island::Apps,
             _ => Island::Pill,
         };
         let from = from.or_else(|| {
             let s = self.screen(monitor)?;
+            if what == What::Start {
+                // 若有啟用獨立搜尋區塊，快捷鍵（Win 鍵）優先從搜尋區塊上方展開；否則精準對齊開始按鈕位置
+                if let Some(r) = s.island(Island::Search) {
+                    return Some(r);
+                }
+                if let Some(bar) = s.surface(Slot::Bar(Island::Apps)) {
+                    let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(What::Start)));
+                    return Some(button.map_or(bar.rect, |b| bar.to_overlay_rect(s.scale, b.r)));
+                }
+                return s.island(Island::Pill);
+            }
             if !self.st.cfg.bar.floating_panels || crate::overlay::panel_owner(&what).is_none() {
                 return s.island(island).or_else(|| s.island(Island::Pill));
             }
@@ -2139,7 +2156,7 @@ impl App {
             let target = if matches!(what, What::Quick(_)) { &What::Quick(Quick::Main) } else { &what };
             let bar = s.surface(Slot::Bar(island)).or_else(|| s.surface(Slot::Bar(Island::Pill)))?;
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
-            Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
+            Some(button.map_or(bar.rect, |b| bar.to_overlay_rect(s.scale, b.r)))
         });
         let fresh = self.panel() != Some(&what);
         let was = std::mem::take(&mut self.soft);

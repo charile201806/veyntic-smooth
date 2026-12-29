@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.4：於執行檔內嵌高解析度 7 尺寸 Veyntic 專屬圖示（免 rc.exe／windres，開始功能表與檔案總管立即可見），並於快速設定「背景執行中」首位加入 Veyntic 圖示（左鍵設定／右鍵選單）。"
+    [string]$Changelog = "Veyntic v3.7.5：新增獨立「搜尋」圓角膠囊島嶼（可於設定→島嶼自由開關與擺放）、修正開始／搜尋選單改從點擊處正上方就地展開（不再從中間動態島跳出）、跨裝置快傳 LocalSend 預設自動帶入電腦名稱 Veyntic (<電腦名稱>) 並支援設定頁自訂暱稱即時熱更新。"
 )
 
 $ErrorActionPreference = "Stop"

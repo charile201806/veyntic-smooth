@@ -281,6 +281,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Tray => tr("Tray icons"),
         Island::Pill => tr("Pill"),
         Island::Apps => tr("Apps"),
+        Island::Search => tr("Search"),
         Island::Memory => tr("Memory"),
         Island::Cpu => tr("Processor"),
         Island::Disk => tr("Disks"),
@@ -917,9 +918,9 @@ fn veyntic(l: &mut List) {
     l.button("收檔資料夾路徑", dir_sub, "變更資料夾", Act::Ext(ExtAct::PickReceiveFolder));
     l.field(
         "區網裝置顯示名稱",
-        "手機與 LocalSend 裝置看到的電腦名稱（按 Enter 儲存）",
+        "預設自動帶入本機電腦名稱方便區分多台電腦；可自訂暱稱後按 Enter 即時生效（清空可還原預設）",
         Field::TransferAlias,
-        "Veyntic PC",
+        &veyntic_ext::transfer::default_device_name(),
     );
     l.switch(
         "收到 HEIC 照片自動轉為 JPG",

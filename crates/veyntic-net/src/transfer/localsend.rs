@@ -125,12 +125,12 @@ impl LocalSendService {
             .set_nonblocking(true)
             .map_err(|e| format!("設定 LocalSend 非阻塞失敗：{}", e))?;
 
-        let fingerprint = generate_local_fingerprint(&device_name);
         let alias = if device_name.trim().is_empty() {
-            "Veyntic PC".to_string()
+            super::default_device_name()
         } else {
-            device_name
+            device_name.trim().to_string()
         };
+        let fingerprint = generate_local_fingerprint(&alias);
 
         let running = Arc::new(AtomicBool::new(true));
         let shared = Arc::new(Mutex::new(LocalSendShared {
@@ -252,6 +252,38 @@ impl LocalSendService {
             .lock()
             .map(|g| g.received.clone())
             .unwrap_or_default()
+    }
+
+    /// 更新區網顯示名稱（留空時自動回復 `Veyntic (<電腦名稱>)`，並立即重新廣播讓手機端更新）
+    pub fn set_device_name(&self, device_name: String) {
+        let alias = if device_name.trim().is_empty() {
+            super::default_device_name()
+        } else {
+            device_name.trim().to_string()
+        };
+        let announce_payload = if let Ok(mut guard) = self.shared.lock() {
+            guard.alias = alias;
+            Some(
+                build_info_json_value(
+                    &guard.alias,
+                    &guard.fingerprint,
+                    guard.port,
+                    &guard.protocol,
+                    true,
+                    true,
+                )
+                .to_string(),
+            )
+        } else {
+            None
+        };
+        if let Some(payload) = announce_payload {
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+                let _ = sock.set_multicast_ttl_v4(4);
+                let target = SocketAddr::from((LOCALSEND_MULTICAST_IP, LOCALSEND_DEFAULT_PORT));
+                let _ = sock.send_to(payload.as_bytes(), target);
+            }
+        }
     }
 
     /// 更新收檔資料夾
@@ -468,7 +500,7 @@ impl LocalSendService {
             })
             .unwrap_or_else(|| {
                 (
-                    "Veyntic PC".to_string(),
+                    super::default_device_name(),
                     self.fingerprint.clone(),
                     self.port,
                     "http".to_string(),

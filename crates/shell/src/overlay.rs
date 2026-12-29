@@ -67,7 +67,8 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 /// The island that normally expands, even when the panel is set to float.
 pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
-        What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
+        // 開始／搜尋面板不強行從中間動態島（Pill）長出，而是從點擊來源（開始按鈕或獨立搜尋區塊）正上方就地展開。
+        What::Home | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
         What::Quick(_) => Some(Island::Status),
         _ => None,
     }
@@ -662,7 +663,7 @@ impl Overlay {
                 What::Menu(_) => layout::at(st, ov_ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, ov_ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
-                w if st.cfg.bar.floating_panels && panel_owner(w).is_some() => layout::popover(st, ov_ctx, p.from, s),
+                w if matches!(w, What::Start) || (st.cfg.bar.floating_panels && panel_owner(w).is_some()) => layout::popover(st, ov_ctx, p.from, s),
                 _ => layout::above(st, ov_ctx, p.from, s, 10.0),
             }
         };
@@ -1408,9 +1409,11 @@ mod tests {
         let mut st = State::new(Default::default(), look);
         for floating in [false, true, false] {
             st.cfg.bar.floating_panels = floating;
-            for what in [What::Start, What::Home, What::Clips, What::Code, What::Shot, What::Update] {
+            for what in [What::Home, What::Clips, What::Code, What::Shot, What::Update] {
                 assert_eq!(grows_from(&st, &what), (!floating).then_some(Island::Pill));
             }
+            // 開始／搜尋永遠就地從點擊處正上方彈出，不再借用中間動態島
+            assert_eq!(grows_from(&st, &What::Start), None);
             assert_eq!(grows_from(&st, &What::Quick(Quick::Main)), (!floating).then_some(Island::Status));
             assert_eq!(grows_from(&st, &What::Widget(Island::Github)), None);
         }

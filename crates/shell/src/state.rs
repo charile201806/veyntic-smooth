@@ -348,7 +348,7 @@ impl Default for ExtState {
             transfer_peers_open: false,
             transfer_text_open: false,
             transfer_receive_dir: String::new(),
-            transfer_alias: "Veyntic PC".into(),
+            transfer_alias: veyntic_ext::transfer::default_device_name(),
             transfer_convert_heic_to_jpg: true,
             transfer_status: "未啟動（待機零耗能）".into(),
             pending_incoming: None,
