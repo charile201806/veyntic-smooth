@@ -1,7 +1,7 @@
 //! Doing what was asked for.
 use crate::app::{App, Tick};
 use crate::jobs;
-use crate::overlay::{grows_from, panel_owner, Slot};
+use crate::overlay::{grows_from_panel, panel_owner, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
@@ -71,7 +71,7 @@ impl App {
                 let mut x = at.x;
                 // A menu of the bar has nothing to do with the panel that is open next to it.
                 if let Slot::Bar(i) = at.slot {
-                    if self.panel().is_some_and(|p| grows_from(&self.st, p) != Some(i)) {
+                    if self.shown.panel.as_ref().is_some_and(|p| grows_from_panel(&self.st, p) != Some(i)) {
                         let was = self.screen(at.monitor).and_then(|s| s.island(i));
                         // The keyboard goes back to the same window, only later.
                         let before = self.before;

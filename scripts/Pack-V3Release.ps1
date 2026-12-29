@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.5：新增獨立「搜尋」圓角膠囊島嶼（可於設定→島嶼自由開關與擺放）、修正開始／搜尋選單改從點擊處正上方就地展開（不再從中間動態島跳出）、跨裝置快傳 LocalSend 預設自動帶入電腦名稱 Veyntic (<電腦名稱>) 並支援設定頁自訂暱稱即時熱更新。"
+    [string]$Changelog = "Veyntic v3.7.6：修正點擊右側「時鐘與狀態」區塊開啟首頁／行事曆時從左側動態島跳出的問題（現在一律從點擊的該側島嶼就地展開），並於「外觀」頁加入一鍵開啟 Windows 透明效果快捷按鈕。"
 )
 
 $ErrorActionPreference = "Stop"

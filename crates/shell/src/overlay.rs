@@ -40,6 +40,8 @@ pub struct Panel {
     pub monitor: isize,
     /// What it belongs to: an island, a button, the point of a click.
     pub from: Rect,
+    /// 實際展開此面板的來源島嶼（例如點擊右側時鐘開啟首頁時為 `Island::Status`，避免跳去左側動態島）。
+    pub owner: Option<Island>,
 }
 
 /// A window taken from the bar by its picture, on its way to another place.
@@ -61,6 +63,15 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
         None
     } else {
         panel_owner(w)
+    }
+}
+
+/// 依開啟當下記錄的來源島嶼決定面板從哪裡長出，避免從別的島嶼跳出。
+pub fn grows_from_panel(st: &State, p: &Panel) -> Option<Island> {
+    if st.cfg.bar.floating_panels {
+        None
+    } else {
+        p.owner.or_else(|| panel_owner(&p.what))
     }
 }
 
@@ -524,8 +535,8 @@ impl Overlay {
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
         // On a screen where its island is left out, a panel floats.
-        let owner = |w: &What| grows_from(st, w).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
-        let grown = panel.as_ref().and_then(|p| Some((owner(&p.what)?, self.panel_overlay_size(st, &sh, &p.what))));
+        let owner = |p: &Panel| grows_from_panel(st, p).filter(|o| st.islands_on(self.m.id).any(|i| i == *o));
+        let grown = panel.as_ref().and_then(|p| Some((owner(p)?, self.panel_overlay_size(st, &sh, &p.what))));
         let mut places = layout::islands(st, &sh, &mut self.ctx, grown);
         // Adding a pin changes the width of the whole bar. Keep the switches under the pointer.
         if matches!(panel.as_ref().map(|p| &p.what), Some(What::Quick(Quick::Tray))) {
@@ -1416,6 +1427,8 @@ mod tests {
             assert_eq!(grows_from(&st, &What::Start), None);
             assert_eq!(grows_from(&st, &What::Quick(Quick::Main)), (!floating).then_some(Island::Status));
             assert_eq!(grows_from(&st, &What::Widget(Island::Github)), None);
+            let home_from_status = Panel { what: What::Home, monitor: 0, from: rect(0.0, 0.0, 0.0, 0.0), owner: Some(Island::Status) };
+            assert_eq!(grows_from_panel(&st, &home_from_status), (!floating).then_some(Island::Status));
         }
     }
     #[test]

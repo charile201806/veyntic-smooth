@@ -347,7 +347,12 @@ fn look(l: &mut List) {
         picks!(cfg.look.glass, look.glass; "液態玻璃" => Glass::Liquid, tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
     );
     if cfg.look.glass == Glass::Liquid && !st.look.transparency {
-        l.note("系統目前關閉 Windows 透明效果，已自動切換為桌布折射液態玻璃；開啟 Windows 透明效果可享即時視窗折射。");
+        l.button(
+            "Windows 透明效果目前為關閉",
+            "因此液態玻璃會折射「桌面桌布」顏色；開啟 Windows 透明效果後即可即時折射後方視窗",
+            "開啟透明效果",
+            Act::Url("ms-settings:colors".into()),
+        );
     }
     if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0) {
         let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);

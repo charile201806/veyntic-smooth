@@ -2158,9 +2158,23 @@ impl App {
             let button = bar.page.out.spots.iter().find(|b| matches!(&b.act, Act::Toggle(w) if w == target));
             Some(button.map_or(bar.rect, |b| bar.to_overlay_rect(s.scale, b.r)))
         });
+        let owner = crate::overlay::panel_owner(&what).map(|default| {
+            // 點擊右側「時鐘與狀態」開啟首頁／行事曆時，直接從右側狀態島展開，不再跳去左側動態島
+            if what == What::Home {
+                if let (Some(r), Some(s)) = (from, self.screen(monitor)) {
+                    if let Some(i) = [Island::Status, Island::Pill]
+                        .into_iter()
+                        .find(|i| s.island(*i).is_some_and(|ir| ir.contains(r.cx(), r.cy())))
+                    {
+                        return i;
+                    }
+                }
+            }
+            default
+        });
         let fresh = self.panel() != Some(&what);
         let was = std::mem::take(&mut self.soft);
-        self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
+        self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)), owner });
         // Before the keyboard: a hidden window cannot have it.
         self.leave_to_game();
         self.passing = None;
@@ -2199,7 +2213,7 @@ impl App {
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
-        self.shown.panel = Some(Panel { what, monitor, from });
+        self.shown.panel = Some(Panel { what, monitor, from, owner: None });
         self.shown.tip = None;
         self.soft = true;
         self.dirty |= topic::VIEW;
@@ -2362,7 +2376,7 @@ impl App {
         if what == What::Menu(Menu::Power) {
             self.st.can_hibernate = util::session::can_hibernate();
         }
-        self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
+        self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0), owner: None });
         self.dirty |= topic::VIEW;
         if !self.run.hands_off {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
