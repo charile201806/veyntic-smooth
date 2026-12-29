@@ -598,6 +598,8 @@ pub struct SearchCfg {
 pub struct Alerts {
     pub do_not_disturb: bool,
     pub in_pill: bool,
+    /// 收到通知或訊息時鎖定膠囊高度，僅水平拉長顯示單行摘要（預設開啟）。
+    pub pill_lock_height_on_notify: bool,
     pub codes: bool,
     pub seconds: u32,
     pub agents: Agents,
@@ -741,7 +743,7 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
+        Self { do_not_disturb: false, in_pill: true, pill_lock_height_on_notify: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
     }
 }
 impl Default for Games {
@@ -869,6 +871,22 @@ impl Config {
             let _ = std::fs::copy(path, path.with_extension("broken.toml"));
         }
         Config::parse(&t)
+    }
+    /// 若既有設定檔存在則完整沿用；若首次啟動（如從 v2 直接升級且未安裝過 Smooth），
+    /// 自動建立乾淨的繁體中文預設設定（不含任何個人稱呼，並停用上游更新檢查）。
+    pub fn load_or_bootstrap(path: &Path) -> Config {
+        if path.exists() {
+            return Self::load(path);
+        }
+        let mut cfg = Config::default();
+        cfg.general.language = "zh-tw".into();
+        cfg.general.name.clear();
+        cfg.general.welcomed = true;
+        cfg.general.updates = false;
+        cfg.alerts.pill_lock_height_on_notify = true;
+        cfg.repair();
+        let _ = cfg.save(path);
+        cfg
     }
     /// What the settings file says.
     pub fn text(&self) -> std::io::Result<String> {
@@ -1159,5 +1177,24 @@ mod tests {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+    #[test]
+    fn bootstrap_creates_clean_zh_tw_defaults_and_preserves_existing() {
+        let p = std::env::temp_dir().join(format!("veyntic-bootstrap-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let fresh = Config::load_or_bootstrap(&p);
+        assert_eq!(fresh.general.language, "zh-tw");
+        assert!(fresh.general.name.is_empty());
+        assert!(fresh.general.welcomed);
+        assert!(!fresh.general.updates);
+        assert!(fresh.alerts.pill_lock_height_on_notify);
+        assert!(p.exists());
+
+        // 若既有設定存在，完整繼承不覆蓋。
+        std::fs::write(&p, "[general]\nlanguage = \"en\"\n[alerts]\npill_lock_height_on_notify = false\n").unwrap();
+        let kept = Config::load_or_bootstrap(&p);
+        assert_eq!(kept.general.language, "en");
+        assert!(!kept.alerts.pill_lock_height_on_notify);
+        let _ = std::fs::remove_file(&p);
     }
 }

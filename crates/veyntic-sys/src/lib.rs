@@ -1,0 +1,13 @@
+//! Veyntic Smooth 系統擴充層（`veyntic-sys`）
+//! 由 `ext-sys` 負責完整實作：
+//! - `config`：`%LOCALAPPDATA%\VeynticSmooth\` 設定、DPAPI 金鑰與 v2 金鑰無痛遷移
+//! - `window_rules`：工作列覆蓋例外軟體匹配與重疊判定
+//! - `power`：SmartPower 智慧省電（EPP 微調、防誤傷自動背景降權與 Write-Ahead Undo）
+//! - `updater`：相容 v2/v3 `update.json` 檢查、SHA-256 校驗與原地安全更新
+
+pub mod config;
+pub mod power;
+pub mod updater;
+pub mod window_rules;
+
+pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

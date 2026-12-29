@@ -99,11 +99,28 @@ pub enum Page {
     Ai,
     Feeds,
     Privacy,
+    /// Veyntic 擴充功能與視窗例外規則設定。
+    Veyntic,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 14] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 15] = [
+        Page::General,
+        Page::Look,
+        Page::Bar,
+        Page::Islands,
+        Page::Apps,
+        Page::Home,
+        Page::Quick,
+        Page::Search,
+        Page::Alerts,
+        Page::Keys,
+        Page::Ai,
+        Page::Feeds,
+        Page::Privacy,
+        Page::Veyntic,
+        Page::About,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,6 +129,8 @@ pub enum Tab {
     Stash,
     Todo,
     Notes,
+    /// 跨裝置快傳、智慧省電、即時字幕與更新工具分頁。
+    Tools,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -133,6 +152,16 @@ pub enum Field {
     Clips,
     /// The search in the settings.
     Find,
+    /// Gemini API Key 遮罩輸入欄（僅透過 DPAPI 加密保存）。
+    GeminiApiKey,
+    /// Gemini Live 模型 ID。
+    GeminiModel,
+    /// 手動新增不覆蓋例外軟體執行檔名。
+    NonOverlayExe,
+    /// 手動新增智慧省電自訂保護名單執行檔名。
+    PowerProtectExe,
+    /// 跨裝置快傳區網顯示名稱。
+    TransferAlias,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,6 +195,173 @@ pub enum Claude {
     Off,
     App,
     Code,
+}
+
+/// 智慧省電處理器 EPP 三段預設。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EppPreset {
+    Eco,
+    #[default]
+    Balanced,
+    Performance,
+}
+
+/// 例外軟體命中時的工作列退讓模式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NonOverlayModeUi {
+    /// 平滑滑出螢幕底緣隱藏，留 3px 感應帶（預設）。
+    #[default]
+    AutoHideSlideOut,
+    /// 暫時解除置頂並退至該視窗 Z-order 後方（選配）。
+    BehindWindow,
+}
+
+/// 區網 LocalSend 線上裝置資訊（供工具分頁顯示）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransferPeerUi {
+    pub id: String,
+    pub alias: String,
+    pub ip: String,
+    pub port: u16,
+}
+
+/// 待確認的 LocalSend 收檔請求。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IncomingTransferUi {
+    pub session_id: String,
+    pub sender: String,
+    pub summary: String,
+}
+
+/// 主面板工具分頁與擴充設定的統一動作列舉。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExtAct {
+    ToggleTransfer,
+    ToggleTransferQr,
+    ToggleTransferPeers,
+    CopyTransferUrl,
+    OpenReceiveFolder,
+    PickReceiveFolder,
+    SendFileToPeer(String),
+    AcceptIncoming(String),
+    RejectIncoming(String),
+    ToggleSmartPower,
+    RestoreSmartPower,
+    SetEppPreset(EppPreset),
+    ToggleBgThrottle,
+    RemoveProtectedExe(String),
+    ToggleTranslate,
+    SetTranslateLang(String),
+    ToggleTranslatePos,
+    ResetTranslatePos,
+    ToggleTranslateKeyBox,
+    ClearApiKey,
+    CheckUpdate,
+    ApplyUpdate,
+    ToggleAutoUpdate,
+    RollbackToV2,
+    ToggleNonOverlayExe(String),
+    RemoveNonOverlayExe(String),
+    SetNonOverlayMode(NonOverlayModeUi),
+    RefreshOpenWindows,
+    TogglePillLockHeight,
+}
+
+/// Veyntic 擴充功能的介面狀態快照。
+#[derive(Clone, Debug)]
+pub struct ExtState {
+    // 跨裝置快傳
+    pub transfer_running: bool,
+    pub transfer_url: String,
+    pub transfer_pin: String,
+    /// QR Code 點陣：(邊長 size, size*size 布林矩陣，true 為深色格)。
+    pub transfer_qr: Option<(usize, Vec<bool>)>,
+    pub transfer_qr_open: bool,
+    pub transfer_peers: Vec<TransferPeerUi>,
+    pub transfer_peers_open: bool,
+    pub transfer_receive_dir: String,
+    pub transfer_alias: String,
+    pub transfer_status: String,
+    pub pending_incoming: Option<IncomingTransferUi>,
+    // 智慧省電
+    pub power_auto_enabled: bool,
+    pub power_epp_mode: EppPreset,
+    pub power_epp_value: Option<u8>,
+    pub power_bg_throttle: bool,
+    pub power_throttled_count: usize,
+    pub power_protected_exes: Vec<String>,
+    pub power_status: String,
+    // 即時字幕（Gemini Live）
+    pub translate_running: bool,
+    pub translate_target_lang: String,
+    pub translate_model: String,
+    pub translate_adjusting_pos: bool,
+    pub translate_has_api_key: bool,
+    pub translate_key_open: bool,
+    pub translate_status: String,
+    // 工作列不覆蓋例外規則
+    pub non_overlay_rules: Vec<String>,
+    pub non_overlay_mode: NonOverlayModeUi,
+    pub running_window_exes: Vec<(String, String)>,
+    // 版本更新（相容 v2/v3 雙軌 update.json）
+    pub update_checking: bool,
+    pub update_downloading: bool,
+    pub update_available_ver: Option<String>,
+    pub update_notes: String,
+    pub update_auto_check: bool,
+    pub update_status: String,
+    pub update_download_url: Option<String>,
+    pub update_sha256: Option<String>,
+}
+
+impl Default for ExtState {
+    fn default() -> Self {
+        Self {
+            transfer_running: false,
+            transfer_url: String::new(),
+            transfer_pin: String::new(),
+            transfer_qr: None,
+            transfer_qr_open: false,
+            transfer_peers: vec![],
+            transfer_peers_open: false,
+            transfer_receive_dir: String::new(),
+            transfer_alias: "Veyntic PC".into(),
+            transfer_status: "未啟動（待機零耗能）".into(),
+            pending_incoming: None,
+            power_auto_enabled: false,
+            power_epp_mode: EppPreset::Balanced,
+            power_epp_value: None,
+            power_bg_throttle: false,
+            power_throttled_count: 0,
+            power_protected_exes: vec![],
+            power_status: "不改亮度與更新率，退出自動還原".into(),
+            translate_running: false,
+            translate_target_lang: "zh-TW".into(),
+            translate_model: "models/gemini-4-live-translate".into(),
+            translate_adjusting_pos: false,
+            translate_has_api_key: false,
+            translate_key_open: false,
+            translate_status: "待機中".into(),
+            non_overlay_rules: vec![],
+            non_overlay_mode: NonOverlayModeUi::AutoHideSlideOut,
+            running_window_exes: vec![],
+            update_checking: false,
+            update_downloading: false,
+            update_available_ver: None,
+            update_notes: String::new(),
+            update_auto_check: true,
+            update_status: format!("v{} 已是最新", veyntic_ext::EXT_VERSION),
+            update_download_url: None,
+            update_sha256: None,
+        }
+    }
+}
+
+impl ExtState {
+    /// 是否有任一擴充背景服務正在運行（供主面板「工具」分頁顯示藍色狀態圓點）。
+    pub fn any_running(&self) -> bool {
+        self.transfer_running || self.power_auto_enabled || self.power_bg_throttle || self.translate_running
+    }
 }
 
 /// What happens when something is clicked.
@@ -277,6 +473,8 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    /// Veyntic 擴充功能操作。
+    Ext(ExtAct),
     Quit,
     RestartExplorer,
 }
@@ -516,6 +714,8 @@ pub struct State {
     pub installed: bool,
     /// How far the settings were moved from the middle of the screen.
     pub settings_at: (f32, f32),
+    /// Veyntic 擴充功能（快傳、智慧省電、即時字幕、例外規則、更新）介面狀態。
+    pub ext: ExtState,
 }
 
 /// A screen, as the settings list it.
@@ -644,6 +844,7 @@ impl State {
             autostart: false,
             installed: false,
             settings_at: (0.0, 0.0),
+            ext: ExtState::default(),
         }
     }
     pub fn today(&self) -> Date {
@@ -662,7 +863,7 @@ impl State {
     }
     /// Whether dots stand for what is typed here.
     pub fn masked(&self, f: Field) -> bool {
-        f == Field::WifiPassword && !self.wifi_show
+        (f == Field::WifiPassword && !self.wifi_show) || f == Field::GeminiApiKey
     }
     /// The time at `secs` as the bar shows it.
     pub fn bar_clock(&self, secs: i64) -> String {

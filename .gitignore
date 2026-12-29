@@ -1,3 +1,9 @@
 /target/
+/dist/
 *.pdb
 /out/
+ext-settings.json
+secrets.bin
+smartpower-undo.json
+boot_state.json
+.env

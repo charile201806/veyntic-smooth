@@ -1,0 +1,16 @@
+# NOTICE / 授權與來源聲明
+
+本專案 **Veyntic Smooth (v3.6.0+)** 係基於開源專案 **Smooth**（`https://github.com/fursonek/smooth`）之原始碼衍生修改而成，並完整遵循 **GNU General Public License v3.0 (GPL-3.0-only)** 授權條款（詳見根目錄 `LICENSE` 檔案）。
+
+## 上游歸屬（Upstream Attribution）
+- 原始專案：Smooth (`https://github.com/fursonek/smooth`)
+- 原作者：Smooth contributors
+- 授權條款：GNU General Public License v3.0（以及 `crates/motion`、`crates/shapes`、`crates/compose` 各自保留之雙授權聲明）
+
+## 主要修改與擴充摘要（Summary of Modifications）
+依據 GNU GPLv3 第 5(a) 條款，茲聲明自上游 `fursonek/smooth` 分支後之主要修改：
+1. 新增獨立擴充層 `crates/veyntic-sys`、`crates/veyntic-net`、`crates/veyntic-ext` 與升級守護程式 `crates/veyntic-guard`。
+2. 整合跨裝置快傳（Web Drop / LocalSend v2 相容）、智慧省電（SmartPower EPP 微調與防誤傷自動背景降權）、Gemini Live Translate 即時字幕與自動更新模組至主面板「工具」分頁。
+3. 客製化 Smooth 原生行為：通知膠囊高度鎖定（只變長不變高）與工作列覆蓋例外軟體退讓規則。
+4. 停用上游 Smooth 內建自動更新檢查，改由 `veyntic-sys::updater` 與 `veyntic-guard` 統一管理更新與安全回退。
+5. 新增繁體中文（台灣慣用語）首次啟動預設初始化、自動化隱私零外洩檢查腳本（`scripts/Check-Privacy.ps1`）與 Windows x64 打包與 CI 流程。

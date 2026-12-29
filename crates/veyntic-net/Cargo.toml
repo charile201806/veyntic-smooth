@@ -1,0 +1,12 @@
+[package]
+name = "veyntic-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Veyntic Smooth 網路與即時翻譯擴充層：Web Drop、LocalSend v2 與 Gemini Live Translate"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true

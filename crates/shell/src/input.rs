@@ -940,8 +940,8 @@ impl App {
             VK_A if ctrl => t.select_all(),
             VK_C | VK_X | VK_INSERT if ctrl => {
                 let s = t.selected();
-                // A password is never copied out.
-                if !s.is_empty() && f != Field::WifiPassword {
+                // 密碼與 API Key 絕不允許複製到剪貼簿。
+                if !s.is_empty() && !matches!(f, Field::WifiPassword | Field::GeminiApiKey) {
                     clipboard::write(host, &clipboard::Clip::Text(s));
                     if k == VK_X {
                         t.insert("");

@@ -115,6 +115,8 @@ pub enum Tick {
     Start,
     /// Has a program done something about the click on its message?
     Answer,
+    /// 按需輪詢 Veyntic 擴充背景服務狀態（未開啟任何服務時不排程）。
+    ExtPoll,
 }
 
 struct TrayMenu {
@@ -278,7 +280,7 @@ pub struct App {
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
-    reached: Vec<isize>,
+    pub reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
     pub game: bool,
@@ -330,6 +332,8 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Veyntic 擴充執行期容器（SmartPower、跨裝置快傳、Gemini Live 即時字幕、更新）。
+    pub ext_rt: veyntic_ext::ExtRuntime,
     quit: bool,
 }
 
@@ -354,7 +358,7 @@ impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
         let config_at = written(&file(CONFIG));
-        let cfg = Config::load(&file(CONFIG));
+        let cfg = Config::load_or_bootstrap(&file(CONFIG));
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -462,6 +466,7 @@ impl App {
             devices: Devices { watched: false, fresh: false, next: Instant::now() },
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            ext_rt: veyntic_ext::ExtRuntime::load(),
             quit: false,
         };
         a.tidy();
@@ -491,6 +496,7 @@ impl App {
             a.at(t, now);
         }
         a.look_at_keyboard();
+        a.init_ext();
         a.arrived();
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
@@ -952,6 +958,7 @@ impl App {
                     self.show(&id);
                 }
             }
+            Tick::ExtPoll => self.poll_ext(),
         }
     }
 
@@ -1569,6 +1576,9 @@ impl App {
                 self.say(tr("The settings are loaded"), "");
             }
             Msg::Picked(p) => self.picked(p),
+            Msg::ExtUpdateChecked(res) => self.on_ext_update_checked(res),
+            Msg::ExtUpdateFailed(err) => self.on_ext_update_failed(err),
+            Msg::ExtTransferSent(res) => self.on_ext_transfer_sent(res),
         }
     }
 
@@ -1775,7 +1785,10 @@ impl App {
         // Nothing else tells that a window was maximised by its button. A hidden bar at the top has to know it too, to
         // leave the window in front its buttons.
         let follow = |h: Hide| h == Hide::Covered || h == Hide::Always && c.bar.edge == Edge::Top;
-        wins::FOLLOW.store(c.bar.backing == Backing::Filled || self.screens.iter().any(|s| follow(self.st.hide_on(s.m.id))), Relaxed);
+        wins::FOLLOW.store(
+            !self.st.ext.non_overlay_rules.is_empty() || c.bar.backing == Backing::Filled || self.screens.iter().any(|s| follow(self.st.hide_on(s.m.id))),
+            Relaxed,
+        );
         let on = c.bar.reserve_space && c.general.replace_taskbar && !self.run.trial && !self.xbox;
         for s in &mut self.screens {
             s.reserve(&self.st, on && self.st.hide_on(s.m.id) == Hide::Never);
@@ -1911,6 +1924,7 @@ impl App {
                 covered.push(s.m.id);
             }
         }
+        self.apply_non_overlay_rules(front, &behind);
         for s in &mut self.screens {
             // What is full screen has no bar next to it.
             let filled = self.st.cfg.bar.backing == Backing::Filled && !covered.contains(&s.m.id) && self.st.wins.iter().any(|w| !w.minimized && wins::fills(w.hwnd, s.m.id));
@@ -2427,7 +2441,7 @@ impl App {
     }
 
     /// Is the menu of a tray icon open, or about to be? The bar does not leave from under it.
-    fn in_tray_menu(&self) -> bool {
+    pub fn in_tray_menu(&self) -> bool {
         self.tray_menu.as_ref().is_some_and(|m| matches!(m.focus, MenuFocus::Waiting) || wins::menu_of(m.pid, |h| self.st.wins.iter().any(|w| w.hwnd == h)))
     }
     fn clear_tray_menu(&mut self) {
@@ -2823,6 +2837,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.shutdown_ext();
         self.end_peek();
         // From now on nobody is told that this copy is running, so another one can take its place.
         win::destroy(self.host);

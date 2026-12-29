@@ -21,7 +21,11 @@ const EVENTS: usize = 4;
 
 fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
-    [(h.stash, Tab::Stash), (h.todo, Tab::Todo), (h.notifications, Tab::Notes)].into_iter().filter(|t| t.0).map(|t| t.1).collect()
+    [(h.stash, Tab::Stash), (h.todo, Tab::Todo), (h.notifications, Tab::Notes), (true, Tab::Tools)]
+        .into_iter()
+        .filter(|t| t.0)
+        .map(|t| t.1)
+        .collect()
 }
 /// The tab on show; the chosen one may have been switched off.
 fn tab(st: &State) -> Option<Tab> {
@@ -90,7 +94,14 @@ fn parts(st: &State, ctx: Ctx) -> Parts {
 /// How tall the list has to be for all that waits there. The same for every tab, so that they stay where they are when
 /// another one is chosen. What was copied is always a lot, and has a window of its own.
 fn needs(st: &State) -> f32 {
-    tabs(st).into_iter().map(|t| if t == Tab::Stash { 0.0 } else { rows(st, t) as f32 * row_height(t) + if t == Tab::Todo { 42.0 } else { 34.0 } }).fold(0.0, f32::max)
+    tabs(st)
+        .into_iter()
+        .map(|t| match t {
+            Tab::Stash => 0.0,
+            Tab::Tools => if st.tab == Tab::Tools { 300.0 } else { 0.0 },
+            _ => rows(st, t) as f32 * row_height(t) + if t == Tab::Todo { 42.0 } else { 34.0 },
+        })
+        .fold(0.0, f32::max)
 }
 /// Whether the whole month leaves no room for the lists.
 pub fn crowded_out(st: &State, ctx: Ctx) -> bool {
@@ -136,12 +147,25 @@ pub fn draw(ui: &mut Ui) {
             let items: Vec<_> = tabs(st)
                 .into_iter()
                 .map(|t| {
-                    let (name, n) = match t {
-                        Tab::Stash => (tr("Stash"), 0),
-                        Tab::Todo => (tr("To do"), st.todos.iter().filter(|t| !t.done).count()),
-                        Tab::Notes => (tr("Notifications"), st.unread()),
+                    let label = match t {
+                        Tab::Stash => tr("Stash").to_string(),
+                        Tab::Todo => {
+                            let n = st.todos.iter().filter(|t| !t.done).count();
+                            if n > 0 { format!("{} {n}", tr("To do")) } else { tr("To do").to_string() }
+                        }
+                        Tab::Notes => {
+                            let n = st.unread();
+                            if n > 0 { format!("{} {n}", tr("Notifications")) } else { tr("Notifications").to_string() }
+                        }
+                        Tab::Tools => {
+                            if st.ext.any_running() {
+                                "工具 ●".to_string()
+                            } else {
+                                "工具".to_string()
+                            }
+                        }
                     };
-                    (if n > 0 { format!("{name}  {n}") } else { name.to_string() }, t == on, Act::Tab(t))
+                    (label, t == on, Act::Tab(t))
                 })
                 .collect();
             ui.segments(a.cut_top(36.0), &items);
@@ -158,7 +182,9 @@ pub fn draw(ui: &mut Ui) {
             ui.button(list.cut_bottom(28.0).center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
             list.cut_bottom(6.0);
         }
-        if rows == 0 {
+        if on == Tab::Tools {
+            ui.out.body = Some((list, super::tools::height(st)));
+        } else if rows == 0 {
             match on {
                 Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
                 Tab::Todo => ui.empty(list, g::TODO, tr("All done"), tr("Write down what you must not forget")),
@@ -168,6 +194,7 @@ pub fn draw(ui: &mut Ui) {
                     ui.button(b, None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-notifications".into()));
                 }
                 Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
+                Tab::Tools => {}
             }
         } else {
             let extra = if on == Tab::Stash { 34.0 } else { 0.0 };
@@ -315,6 +342,7 @@ fn rows(st: &State, t: Tab) -> usize {
         Tab::Stash => st.stash.items.len(),
         Tab::Todo => st.todos.len(),
         Tab::Notes => st.notes.len(),
+        Tab::Tools => 1,
     }
 }
 fn row_height(t: Tab) -> f32 {
@@ -322,6 +350,7 @@ fn row_height(t: Tab) -> f32 {
         Tab::Stash => 46.0,
         Tab::Todo => 36.0,
         Tab::Notes => 62.0,
+        Tab::Tools => 100.0,
     }
 }
 pub fn ago(st: &State, utc: i64) -> String {
@@ -403,6 +432,7 @@ pub fn body(ui: &mut Ui) {
                 ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
             }
         }
+        Tab::Tools => super::tools::draw(ui),
     }
 }
 

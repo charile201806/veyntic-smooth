@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-compose"
-version = "0.6.1"
+version = "3.6.0"
 dependencies = [
  "smooth-motion",
  "smooth-shapes",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "0.6.1"
+version = "3.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -137,11 +137,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "0.6.1"
+version = "3.6.0"
 
 [[package]]
 name = "smooth-platform"
-version = "0.6.1"
+version = "3.6.0"
 dependencies = [
  "smooth-core",
  "windows",
@@ -152,20 +152,21 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "0.6.1"
+version = "3.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "smooth-shell"
-version = "0.6.1"
+version = "3.6.0"
 dependencies = [
  "serde_json",
  "smooth-compose",
  "smooth-core",
  "smooth-motion",
  "smooth-platform",
+ "veyntic-ext",
  "windows",
  "windows-core",
  "windows-numerics",
@@ -268,6 +269,43 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "veyntic-ext"
+version = "3.6.0"
+dependencies = [
+ "veyntic-net",
+ "veyntic-sys",
+]
+
+[[package]]
+name = "veyntic-guard"
+version = "3.6.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "veyntic-net"
+version = "3.6.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "veyntic-sys"
+version = "3.6.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "windows"

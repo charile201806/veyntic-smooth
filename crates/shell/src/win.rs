@@ -554,6 +554,19 @@ pub fn cancel_ime(h: isize) {
 pub fn there() -> bool {
     unsafe { FindWindowW(HOST, &home()).is_ok() }
 }
+/// 查詢目前佔用相同設定目錄的實例 PID 與執行檔路徑。
+pub fn running_instance() -> Option<(u32, String)> {
+    unsafe {
+        let h = FindWindowW(HOST, &home()).ok()?;
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let path = smooth_platform::util::process_path(pid).unwrap_or_default();
+        Some((pid, path))
+    }
+}
 /// Send a request to the instance that is already running.
 pub fn call(c: Call) -> Option<u32> {
     unsafe {

@@ -34,6 +34,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Ai => (g::BOLT, tr("AI limits")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
+        Page::Veyntic => (g::LINK, "擴充與規則"),
         Page::About => (g::INFO, tr("About")),
     }
 }
@@ -307,6 +308,7 @@ fn rows(l: &mut List, p: Page) {
         Page::Ai => ai(l),
         Page::Feeds => feeds(l),
         Page::Privacy => privacy(l),
+        Page::Veyntic => veyntic(l),
         Page::About => about(l),
     }
 }
@@ -642,6 +644,12 @@ fn alerts(l: &mut List) {
     l.section(tr("Notifications"));
     l.toggle(tr("Do not disturb"), tr("New ones wait quietly in the home panel"), cfg.alerts.do_not_disturb, |c| c.alerts.do_not_disturb ^= true);
     l.toggle(tr("Show in the pill"), "", cfg.alerts.in_pill, |c| c.alerts.in_pill ^= true);
+    l.switch(
+        "通知膠囊鎖定高度（只變長、不變高）",
+        "收到通知時與相鄰工作列島嶼維持等高，僅水平單行拉長顯示摘要",
+        cfg.alerts.pill_lock_height_on_notify,
+        Act::Ext(ExtAct::TogglePillLockHeight),
+    );
     l.pick(tr("For how long"), "", picks!(cfg.alerts.seconds, alerts.seconds; tr("4 s") => 4, tr("6 s") => 6, tr("10 s") => 10, tr("20 s") => 20));
     l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, |c| c.alerts.codes ^= true);
     l.toggle(tr("Screenshots"), tr("They wait in the pill for a moment, to be dragged where you need them"), cfg.alerts.shots, |c| c.alerts.shots ^= true);
@@ -804,6 +812,121 @@ fn privacy(l: &mut List) {
     l.button(tr("Your data"), "", tr("Open folder"), Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()));
     l.button(tr("Settings in a file"), tr("For another PC or to be safe. The addresses of your calendars are in it too"), tr("Save…"), Act::KeepSettings);
     l.button(tr("Settings from a file"), tr("Takes the place of what is set now"), tr("Load…"), Act::LoadSettings);
+}
+
+fn veyntic(l: &mut List) {
+    let st = l.ui.st;
+    let cfg = &st.cfg;
+    let ext = &st.ext;
+
+    l.section("工作列覆蓋例外軟體");
+    l.note("預設覆蓋在視窗上方；當下方名單內的軟體於某螢幕最大化或與工作列重疊時，僅對該螢幕自動退讓。");
+    l.choose(
+        "命中例外時的退讓方式",
+        "預設滑出底緣隱藏（保留 3px 靠底觸發帶），或選配退至該視窗後方",
+        &[
+            (
+                "自動收合滑出".to_string(),
+                ext.non_overlay_mode == NonOverlayModeUi::AutoHideSlideOut,
+                Act::Ext(ExtAct::SetNonOverlayMode(NonOverlayModeUi::AutoHideSlideOut)),
+            ),
+            (
+                "退至視窗後方".to_string(),
+                ext.non_overlay_mode == NonOverlayModeUi::BehindWindow,
+                Act::Ext(ExtAct::SetNonOverlayMode(NonOverlayModeUi::BehindWindow)),
+            ),
+        ],
+    );
+    l.field(
+        "手動新增例外軟體",
+        "輸入執行檔名（例如 code.exe、excel.exe）後按 Enter 加入",
+        Field::NonOverlayExe,
+        "code.exe",
+    );
+    for exe in &ext.non_overlay_rules {
+        l.button(exe, "命中且重疊時不覆蓋此軟體", "移除", Act::Ext(ExtAct::RemoveNonOverlayExe(exe.clone())));
+    }
+    l.button(
+        "從目前開啟視窗一鍵勾選加入",
+        "掃描目前桌面上可見的應用程式視窗",
+        "重新掃描",
+        Act::Ext(ExtAct::RefreshOpenWindows),
+    );
+    for (exe, title) in ext.running_window_exes.iter().take(12) {
+        let on = ext.non_overlay_rules.iter().any(|r| r.eq_ignore_ascii_case(exe));
+        l.switch(exe, title, on, Act::Ext(ExtAct::ToggleNonOverlayExe(exe.clone())));
+    }
+
+    l.section("通知膠囊行為");
+    l.switch(
+        "通知膠囊鎖定高度（只變長、不變高）",
+        "收到通知時與相鄰工作列島嶼等高，僅水平拉長顯示單行摘要",
+        cfg.alerts.pill_lock_height_on_notify,
+        Act::Ext(ExtAct::TogglePillLockHeight),
+    );
+
+    l.section("智慧省電保護名單");
+    l.note("系統核心、輸入法、防毒、正在發聲的音訊程序、通話軟體與主流瀏覽器皆已內建保護，絕不誤傷降權。");
+    l.field(
+        "新增自訂保護軟體",
+        "輸入永不背景降權的執行檔名（按 Enter 加入）",
+        Field::PowerProtectExe,
+        "app.exe",
+    );
+    for exe in &ext.power_protected_exes {
+        l.button(exe, "自訂保護名單（永不降權）", "移除", Act::Ext(ExtAct::RemoveProtectedExe(exe.clone())));
+    }
+
+    l.section("跨裝置快傳偏好");
+    let dir_sub = if ext.transfer_receive_dir.is_empty() {
+        "預設：下載資料夾\\VeynticDrop"
+    } else {
+        ext.transfer_receive_dir.as_str()
+    };
+    l.button("收檔資料夾路徑", dir_sub, "變更資料夾", Act::Ext(ExtAct::PickReceiveFolder));
+    l.field(
+        "區網裝置顯示名稱",
+        "手機與 LocalSend 裝置看到的電腦名稱（按 Enter 儲存）",
+        Field::TransferAlias,
+        "Veyntic PC",
+    );
+
+    l.section("即時字幕（Gemini Live）");
+    l.field(
+        "Gemini API Key",
+        if ext.translate_has_api_key { "已使用 Windows DPAPI 加密保存（輸入新值按 Enter 覆寫）" } else { "僅以 Windows DPAPI 加密保存於本機，絕不寫入明文" },
+        Field::GeminiApiKey,
+        "AIza…",
+    );
+    if ext.translate_has_api_key {
+        l.button("清除已儲存的金鑰", "移除本機 DPAPI 加密金鑰", "清除金鑰", Act::Ext(ExtAct::ClearApiKey));
+    }
+    l.field(
+        "Gemini Live 模型 ID",
+        "預設 models/gemini-4-live-translate（按 Enter 儲存）",
+        Field::GeminiModel,
+        "models/gemini-4-live-translate",
+    );
+
+    l.section("版本更新與架構切換");
+    l.switch(
+        "啟動時自動檢查更新",
+        "延遲 8 秒於背景檢查 v3_rust 通道新版（SHA-256 校驗）",
+        ext.update_auto_check,
+        Act::Ext(ExtAct::ToggleAutoUpdate),
+    );
+    l.button(
+        &format!("目前版本 v{}", veyntic_ext::EXT_VERSION),
+        &ext.update_status,
+        if ext.update_available_ver.is_some() { "立即更新" } else { "檢查更新" },
+        if ext.update_available_ver.is_some() { Act::Ext(ExtAct::ApplyUpdate) } else { Act::Ext(ExtAct::CheckUpdate) },
+    );
+    l.button(
+        "切回 v2 原架構穩定版",
+        "若有相容需求，可隨時還原並切換回 v2 動態島穩定版",
+        "切回 v2",
+        Act::Ext(ExtAct::RollbackToV2),
+    );
 }
 
 fn about(l: &mut List) {

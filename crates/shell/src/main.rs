@@ -3,6 +3,7 @@ mod acts;
 mod app;
 mod clips;
 mod drop;
+mod ext;
 mod guard;
 mod icons;
 mod input;
@@ -86,7 +87,26 @@ fn main() {
     }
 }
 
+/// 啟動前檢查是否已有外部舊版 `smooth.exe` 佔用工作列；若有，先優雅結束舊程序再接手，避免雙工作列重疊。
+fn takeover_legacy_smooth() {
+    let my_exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if let Some((pid, other_path)) = win::running_instance() {
+        let lower = other_path.to_lowercase();
+        let is_legacy_smooth = lower.ends_with("\\smooth.exe") || lower == "smooth.exe";
+        if is_legacy_smooth && lower != my_exe {
+            if let Some(qpid) = win::call(win::Call::Quit) {
+                guard::ended(qpid, Duration::from_secs(5));
+            } else {
+                guard::ended(pid, Duration::from_secs(3));
+            }
+        }
+    }
+}
+
 fn run(trial: bool) {
+    if !trial {
+        takeover_legacy_smooth();
+    }
     let since = Instant::now();
     while !guard::alone() {
         // One that is about to end no longer answers. Then this one takes its place.
@@ -105,18 +125,23 @@ fn run(trial: bool) {
     }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
+        veyntic_ext::emergency_restore();
         let text = format!("{} {}\n{p}\n{}\n", smooth_core::APP, env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
         let _ = std::fs::write(util::data_dir().join("crash.txt"), text);
         before(p);
     }));
     match std::panic::catch_unwind(|| app::start(how)) {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => {
+            veyntic_ext::emergency_restore();
+        }
         Ok(Err(e)) => {
+            veyntic_ext::emergency_restore();
             taskbar::give_back(PATIENCE);
             install::failed(&e);
             std::process::exit(1);
         }
         Err(_) => {
+            veyntic_ext::emergency_restore();
             taskbar::give_back(PATIENCE);
             std::process::exit(guard::PANIC as i32);
         }

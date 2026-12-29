@@ -549,6 +549,7 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::Ext(e) => self.handle_ext_act(e),
             Act::Quit => self.quit(),
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
@@ -767,6 +768,7 @@ impl App {
                 }
             }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::GeminiApiKey | Field::GeminiModel | Field::NonOverlayExe | Field::PowerProtectExe | Field::TransferAlias => self.submit_ext_field(f),
         }
     }
     /// Fields that hold a setting take effect when they are left.

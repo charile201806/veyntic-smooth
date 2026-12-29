@@ -1,0 +1,244 @@
+//! 跨裝置快傳統一模組（Web Drop 手機掃碼免裝 App 雙向互傳 + LocalSend v2 區網互傳）
+//! 嚴守「按需啟停」原則：關閉時零背景執行緒、零開啟網路連接埠。
+
+pub mod localsend;
+pub mod qrcode;
+pub mod webdrop;
+
+use std::path::{Path, PathBuf};
+
+pub use localsend::{
+    LanPeer, LanReceivedItem, LocalSendService, PendingTransferRequest, LOCALSEND_DEFAULT_PORT,
+    LOCALSEND_MULTICAST_IP,
+};
+pub use qrcode::{encode_qr, QrMatrix};
+pub use webdrop::{
+    detect_local_lan_ip, is_rfc1918_or_loopback, sanitize_relative_path, WebDropReceivedEvent,
+    WebDropServer, WebShareItem, WebShareKind, DEFAULT_WEBDROP_PORT,
+};
+
+/// 跨裝置快傳啟動設定
+#[derive(Debug, Clone)]
+pub struct TransferConfig {
+    /// 區網顯示的裝置名稱（絕不可寫死個人姓名，預設為 "Veyntic PC"）
+    pub device_name: String,
+    /// 收檔資料夾路徑
+    pub receive_dir: PathBuf,
+    /// Web Drop 偏好的 TCP 埠（預設 45877，佔用自動退避）
+    pub webdrop_port: u16,
+    /// LocalSend 偏好的 TCP 埠（預設 53317，佔用自動退避）
+    pub localsend_port: u16,
+    /// 是否自動接受 LocalSend 傳入檔案（預設 false，交由待確認佇列讓使用者同意）
+    pub localsend_auto_accept: bool,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        let receive_dir = std::env::var("USERPROFILE")
+            .map(|p| PathBuf::from(p).join("Downloads").join("VeynticDrop"))
+            .unwrap_or_else(|_| std::env::temp_dir().join("VeynticDrop"));
+        Self {
+            device_name: "Veyntic PC".to_string(),
+            receive_dir,
+            webdrop_port: DEFAULT_WEBDROP_PORT,
+            localsend_port: LOCALSEND_DEFAULT_PORT,
+            localsend_auto_accept: false,
+        }
+    }
+}
+
+/// 供 `ui-shell` 主面板直接渲染的跨裝置快傳狀態快照
+#[derive(Debug, Clone, Default)]
+pub struct TransferSnapshot {
+    pub active: bool,
+    pub lan_ip: String,
+    pub webdrop_port: u16,
+    pub webdrop_url: String,
+    pub pairing_code: String,
+    pub qr_matrix: Option<QrMatrix>,
+    pub receive_dir: PathBuf,
+    pub share_items: Vec<WebShareItem>,
+    pub web_received: Vec<WebDropReceivedEvent>,
+    pub localsend_port: u16,
+    pub peers: Vec<LanPeer>,
+    pub pending_requests: Vec<PendingTransferRequest>,
+    pub lan_received: Vec<LanReceivedItem>,
+}
+
+/// 跨裝置快傳統一管理器（整合 Web Drop 與 LocalSend v2，按需啟停）
+pub struct TransferManager {
+    config: TransferConfig,
+    webdrop: Option<WebDropServer>,
+    localsend: Option<LocalSendService>,
+}
+
+impl Default for TransferManager {
+    fn default() -> Self {
+        Self::new(TransferConfig::default())
+    }
+}
+
+impl TransferManager {
+    /// 建立尚未啟動的快傳管理器（零執行緒、零連接埠）
+    pub fn new(config: TransferConfig) -> Self {
+        Self {
+            config,
+            webdrop: None,
+            localsend: None,
+        }
+    }
+
+    /// 是否正在運行
+    pub fn is_running(&self) -> bool {
+        self.webdrop.is_some() || self.localsend.is_some()
+    }
+
+    /// 啟動 Web Drop 與 LocalSend v2 服務
+    pub fn start(&mut self) -> Result<TransferSnapshot, String> {
+        if self.is_running() {
+            return Ok(self.snapshot());
+        }
+        let wd = WebDropServer::start_with_options(
+            self.config.webdrop_port,
+            self.config.device_name.clone(),
+            self.config.receive_dir.clone(),
+            Vec::new(),
+        )?;
+
+        // LocalSend 啟動失敗不阻斷 Web Drop，僅記錄並降級運作
+        let ls = LocalSendService::start(
+            self.config.localsend_port,
+            self.config.device_name.clone(),
+            self.config.receive_dir.clone(),
+            self.config.localsend_auto_accept,
+            true,
+        )
+        .ok();
+
+        self.webdrop = Some(wd);
+        self.localsend = ls;
+        Ok(self.snapshot())
+    }
+
+    /// 立即停止所有快傳服務，釋放所有執行緒與網路連接埠
+    pub fn stop(&mut self) {
+        if let Some(mut wd) = self.webdrop.take() {
+            wd.stop();
+        }
+        if let Some(mut ls) = self.localsend.take() {
+            ls.stop();
+        }
+    }
+
+    /// 更新設定（如收檔資料夾與裝置顯示名稱）
+    pub fn update_config(&mut self, config: TransferConfig) {
+        if let Some(ref wd) = self.webdrop {
+            wd.set_receive_dir(config.receive_dir.clone());
+        }
+        if let Some(ref ls) = self.localsend {
+            ls.set_receive_dir(config.receive_dir.clone());
+        }
+        self.config = config;
+    }
+
+    /// 取得最新狀態快照（供主面板與設定頁顯示）
+    pub fn snapshot(&self) -> TransferSnapshot {
+        let mut snap = TransferSnapshot {
+            active: self.is_running(),
+            receive_dir: self.config.receive_dir.clone(),
+            ..Default::default()
+        };
+        if let Some(ref wd) = self.webdrop {
+            snap.lan_ip = wd.lan_ip.clone();
+            snap.webdrop_port = wd.port;
+            snap.webdrop_url = wd.share_url();
+            snap.pairing_code = wd.pairing_code.clone();
+            snap.qr_matrix = wd.qr_matrix();
+            snap.share_items = wd.share_items();
+            snap.web_received = wd.recent_received();
+        }
+        if let Some(ref ls) = self.localsend {
+            snap.localsend_port = ls.port;
+            snap.peers = ls.peers();
+            snap.pending_requests = ls.pending_requests();
+            snap.lan_received = ls.recent_received();
+        }
+        snap
+    }
+
+    /// 重新產生 Web Drop 6 位數配對碼
+    pub fn regenerate_pairing_code(&mut self) -> Option<String> {
+        self.webdrop.as_mut().map(|wd| wd.regenerate_pairing_code())
+    }
+
+    /// 推送本機檔案至手機 Web Drop 下載清單
+    pub fn add_web_share_file(&self, path: &Path) -> Result<WebShareItem, String> {
+        let wd = self
+            .webdrop
+            .as_ref()
+            .ok_or_else(|| "請先啟動跨裝置快傳服務。".to_string())?;
+        wd.add_share_file(path)
+    }
+
+    /// 推送文字或網址至手機 Web Drop 清單
+    pub fn add_web_share_text(&self, text: &str) -> Result<WebShareItem, String> {
+        let wd = self
+            .webdrop
+            .as_ref()
+            .ok_or_else(|| "請先啟動跨裝置快傳服務。".to_string())?;
+        wd.add_share_text(text)
+    }
+
+    /// 移除指定 Web Drop 分享項目
+    pub fn remove_web_share_item(&self, id: &str) {
+        if let Some(ref wd) = self.webdrop {
+            wd.remove_share_item(id);
+        }
+    }
+
+    /// 同意或拒絕待確認的 LocalSend 傳入請求
+    pub fn resolve_incoming_request(&self, request_id: &str, accept: bool) -> bool {
+        self.localsend
+            .as_ref()
+            .map(|ls| ls.resolve_request(request_id, accept))
+            .unwrap_or(false)
+    }
+
+    /// 透過 LocalSend 傳送檔案給指定線上裝置（依指紋尋找）
+    pub fn send_files_to_peer(
+        &self,
+        peer_fingerprint: &str,
+        file_paths: &[PathBuf],
+    ) -> Result<String, String> {
+        let ls = self
+            .localsend
+            .as_ref()
+            .ok_or_else(|| "LocalSend 服務尚未啟動。".to_string())?;
+        let peer = ls
+            .peers()
+            .into_iter()
+            .find(|p| p.fingerprint == peer_fingerprint)
+            .ok_or_else(|| "找不到指定的線上裝置，請確認對方仍在同一區網內。".to_string())?;
+        ls.send_files_to_peer(&peer, file_paths)
+    }
+
+    /// 透過 LocalSend 傳送文字給指定線上裝置
+    pub fn send_text_to_peer(&self, peer_fingerprint: &str, text: &str) -> Result<String, String> {
+        let ls = self
+            .localsend
+            .as_ref()
+            .ok_or_else(|| "LocalSend 服務尚未啟動。".to_string())?;
+        let peer = ls
+            .peers()
+            .into_iter()
+            .find(|p| p.fingerprint == peer_fingerprint)
+            .ok_or_else(|| "找不到指定的線上裝置。".to_string())?;
+        ls.send_text_to_peer(&peer, text)
+    }
+}
+
+impl Drop for TransferManager {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "veyntic-guard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Veyntic v3 超輕量（< 1 MB）獨立升級、原子替換與防崩潰自動回退守護行程"
+
+[lib]
+name = "veyntic_guard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "veyntic-guard"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true

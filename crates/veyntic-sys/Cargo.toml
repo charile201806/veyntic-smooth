@@ -1,0 +1,13 @@
+[package]
+name = "veyntic-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Veyntic Smooth 系統擴充層：設定與 DPAPI 金鑰管理、不覆蓋視窗規則、智慧省電與自動更新"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true

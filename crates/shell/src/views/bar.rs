@@ -71,7 +71,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
 }
 pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
-        Pill::Toast => 62.0,
+        Pill::Toast if !st.cfg.alerts.pill_lock_height_on_notify => 62.0,
         _ => PILL_H,
     }
 }
@@ -340,7 +340,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
     let c = f.c;
     let day = Date::of(st.now);
     match i {
-        Island::Pill => return pill(f, st),
+        Island::Pill => return pill(f, st, ctx),
         Island::Apps => return apps(f, st, ctx),
         Island::Tray => return tray(f, st, ctx),
         Island::ShowDesktop => return f.add(H, |ui, r| ui.p.icon(g::SCREEN, r, 18.0, c.text)),
@@ -672,7 +672,7 @@ pub fn greeting(st: &State) -> String {
         18..=22 => tr("Good evening"),
         _ => tr("Good night"),
     };
-    let name = if st.cfg.general.name.is_empty() { st.user.split(' ').next().unwrap_or("") } else { &st.cfg.general.name };
+    let name = st.cfg.general.name.trim();
     if name.is_empty() {
         hello.into()
     } else {
@@ -691,7 +691,7 @@ pub fn shot_place(st: &State) -> Option<Rect> {
     Some(rect(SHOT_GAP, (PILL_H - SHOT_H) / 2.0, w, SHOT_H))
 }
 
-fn pill(f: &mut Flow, st: &State) {
+fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     match st.pill() {
         Pill::Idle => {
@@ -790,6 +790,45 @@ fn pill(f: &mut Flow, st: &State) {
         }
         Pill::Toast => {
             let Some(Toast { note: n, .. }) = &st.toast else { return };
+            if st.cfg.alerts.pill_lock_height_on_notify {
+                // 通知膠囊「只變長、不變高」：嚴格鎖定基準高度，改為單行水平彈簧拉長。
+                let max_total = (ctx.w * 0.32).min(420.0).max(180.0);
+                // 左留白(12) + 圖示(22) + 間距(8) + 右間距(6) + 關閉鈕(24) + 右留白(10) = 82
+                let max_text = (max_total - 82.0).max(96.0);
+                let body = n.body.replace('\n', " ");
+                let sender = if !n.app.trim().is_empty() {
+                    n.app.trim()
+                } else if !n.title.trim().is_empty() {
+                    n.title.trim()
+                } else {
+                    "通知"
+                };
+                let summary = match (!n.title.trim().is_empty() && n.title.trim() != sender, !body.trim().is_empty()) {
+                    (true, true) => format!("{sender} · {} — {}", n.title.trim(), body.trim()),
+                    (true, false) => format!("{sender} · {}", n.title.trim()),
+                    (false, true) => format!("{sender} · {}", body.trim()),
+                    (false, false) => sender.to_string(),
+                };
+                f.gap(12.0);
+                f.add(22.0, |ui, r| match smooth_core::color::Color::parse(&n.body) {
+                    _ if !n.aumid.is_empty() || n.face.is_some() => ui.sender(n, r.center(22.0, 22.0)),
+                    Some(picked) => ui.p.fill(r.center(18.0, 18.0), 6.0, picked),
+                    None if n.app == smooth_core::APP => ui.p.circle(r.cx(), r.cy(), 4.5, c.accent),
+                    None => ui.p.circle(r.cx(), r.cy(), 4.5, c.accent),
+                });
+                f.gap(8.0);
+                let measured = f.sh.measure(&summary, 13.0, 500, None).0.ceil() + 2.0;
+                let text_w = measured.clamp(80.0, max_text);
+                f.add(text_w, |ui, r| {
+                    ui.text(&summary, r, 13.0, 500, c.text);
+                });
+                f.gap(6.0);
+                f.add(24.0, |ui, r| {
+                    ui.icon_button(r.center(24.0, 24.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
+                });
+                f.gap(10.0);
+                return;
+            }
             f.gap(16.0);
             f.add(32.0, |ui, r| match smooth_core::color::Color::parse(&n.body) {
                 _ if !n.aumid.is_empty() || n.face.is_some() => ui.sender(n, r.center(34.0, 34.0)),
@@ -1015,5 +1054,36 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+    #[test]
+    fn toast_pill_locks_height_and_caps_width_when_enabled() {
+        use super::*;
+        let mut st = State::new(Default::default(), plain());
+        assert!(st.cfg.alerts.pill_lock_height_on_notify);
+        st.toast = Some(Toast {
+            note: smooth_platform::notify::Note {
+                id: 1,
+                app: "測試應用".into(),
+                aumid: String::new(),
+                title: "這是一則非常非常長的通知標題用來測試單行水平拉長上限".into(),
+                body: "這裡是非常詳細的通知內文摘要，驗證高度絕不膨脹且寬度不超過螢幕 32% 或 420px".into(),
+                at: 0,
+                face: None,
+                source: None,
+                link: None,
+                tray: None,
+            },
+            until: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            to: To::Sender,
+        });
+        assert_eq!(pill_height(&st), PILL_H);
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+        let (w, h) = size(&st, &sh, ctx, Island::Pill);
+        assert_eq!(h, PILL_H);
+        assert!(w <= 420.0 + 1.0, "locked toast pill width exceeded 420px: {w}");
+        // 關閉鎖高選項後恢復原本 62px 雙行高度。
+        st.cfg.alerts.pill_lock_height_on_notify = false;
+        assert_eq!(pill_height(&st), 62.0);
     }
 }

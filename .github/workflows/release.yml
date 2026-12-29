@@ -1,88 +1,65 @@
-name: release
+name: Veyntic Smooth Release (Windows x64)
+
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*"
+  workflow_dispatch:
 
-permissions: {}
-
-env:
-  TAG: ${{ github.ref_name }}
+permissions:
+  contents: write
 
 jobs:
-  # Everything that runs code of others, such as the build scripts of libraries, happens here and may only read.
-  build:
-    strategy:
-      matrix:
-        include:
-          - { os: windows-latest, file: smooth.exe }
-          - { os: windows-11-arm, file: smooth-arm64.exe }
-    runs-on: ${{ matrix.os }}
-    # Nobody waits for a version because the one for ARM64 did not work out.
-    continue-on-error: ${{ matrix.file != 'smooth.exe' }}
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: The tag, the program and the changelog agree
-        run: |
-          v="${TAG#v}"
-          grep -qx "version = \"$v\"" Cargo.toml
-          awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
-          grep -q '[^[:space:]]' notes.md
-      - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p smooth-shell
-      - name: It says what it should
-        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
-      - name: It starts on a fresh Windows, without the Visual C++ runtime
-        run: "! grep -aqi vcruntime140 target/release/smooth.exe"
-      - run: mkdir out && cp target/release/smooth.exe "out/$FILE" && cd out && sha256sum -t "$FILE" > "$FILE.sha256"
-        env:
-          FILE: ${{ matrix.file }}
-      - if: matrix.file == 'smooth.exe'
-        run: cp notes.md out
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-${{ matrix.file }}
-          path: out
-          if-no-files-found: error
-
-  # Only this may write, and it runs nothing but the steps below.
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
+  build-and-package:
+    name: Windows x64 隱私檢查、測試與打包
+    runs-on: windows-latest
     env:
-      GH_TOKEN: ${{ github.token }}
+      CARGO_TERM_COLOR: always
+
     steps:
-      - uses: actions/checkout@v4
+      - name: 簽出原始碼
+        uses: actions/checkout@v4
+
+      - name: 安裝 Rust 工具鏈
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 啟用 Cargo 快取
+        uses: Swatinem/rust-cache@v2
+
+      - name: 執行零個人資訊外洩檢查
+        shell: pwsh
+        run: ./scripts/Check-Privacy.ps1
+
+      - name: 執行全 Workspace 單元測試
+        shell: pwsh
+        run: ./scripts/Build-SmoothV3.ps1 -Test
+
+      - name: 打包 Release 與產出 update.json 片段
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = if ($tag -match '^v(.+)$') { $Matches[1] } else { "" }
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            ./scripts/Pack-V3Release.ps1
+          } else {
+            ./scripts/Pack-V3Release.ps1 -Version $ver
+          }
+
+      - name: 上傳建置產物（Workflow Artifacts）
+        uses: actions/upload-artifact@v4
         with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
+          name: veyntic-smooth-win-x64
+          path: |
+            dist/Veyntic-win-v*-rust-x64.zip
+            dist/update-v3-snippet.json
+
+      - name: 建立 GitHub Release（僅 Tag 觸發）
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
-          pattern: release-*
-          merge-multiple: true
-          path: out
-      - run: cat smooth*.sha256 > SHA256SUMS.txt && sha256sum --check --strict SHA256SUMS.txt
-        working-directory: out
-      - name: Attest build provenance
-        uses: actions/attest@v4
-        with:
-          subject-path: out/smooth*.exe
-      # Running copies look for the file with the name for their processor, and compare it with the sum GitHub keeps.
-      - run: gh release create "$TAG" out/smooth*.exe out/SHA256SUMS.txt --verify-tag --title "Smooth ${TAG#v}" --notes-file out/notes.md
-      # The version is out by now, so a Discord that does not answer must not make this look like a failure.
-      - name: Tell the Discord server
-        continue-on-error: true
-        env:
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-        run: python3 .github/announce.py "$TAG" out/notes.md
+          files: |
+            dist/Veyntic-win-v*-rust-x64.zip
+            dist/update-v3-snippet.json
+          body: |
+            本發佈遵循 GNU GPLv3 授權，基於開源專案 [fursonek/smooth](https://github.com/fursonek/smooth) 修改建置。
+            請一併參考壓縮包內的 `LICENSE` 與 `NOTICE` 檔案。

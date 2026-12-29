@@ -7,6 +7,7 @@ pub mod quick;
 pub mod settings;
 pub mod start;
 pub mod switcher;
+pub mod tools;
 pub mod update;
 pub mod welcome;
 pub mod widgets;

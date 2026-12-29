@@ -102,6 +102,12 @@ pub enum Msg {
     Loaded(Option<Box<Config>>),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// Veyntic 雙軌更新檢查結果。
+    ExtUpdateChecked(veyntic_ext::updater::UpdateCheckResult),
+    /// Veyntic 更新或回退過程發生錯誤。
+    ExtUpdateFailed(String),
+    /// LocalSend 主動傳檔結果。
+    ExtTransferSent(Result<String, String>),
 }
 
 /// A way back to the interface's thread, which it wakes up.

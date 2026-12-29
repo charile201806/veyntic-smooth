@@ -1,0 +1,11 @@
+[package]
+name = "veyntic-ext"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Veyntic Smooth 統一擴充門面 Crate（整合 veyntic-sys 與 veyntic-net 供 shell 層串接）"
+
+[dependencies]
+veyntic-sys.workspace = true
+veyntic-net.workspace = true
