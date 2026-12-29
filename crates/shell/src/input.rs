@@ -558,8 +558,10 @@ impl App {
     }
     /// What was pressed gives way and lights up at that point; `None` when it is let go.
     fn feel(&mut self, n: usize, slot: Slot, place: Place, at: Option<(f32, f32)>) {
+        let ov = self.screens[n].scale;
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
-            s.page.press(cx, place, at.map(|(x, y)| (x - s.rect.x, y - s.rect.y)))?;
+            let k = ov / s.scale;
+            s.page.press(cx, place, at.map(|(x, y)| ((x - s.rect.x) * k, (y - s.rect.y) * k)))?;
             match s.page.spot(place).and_then(|p| p.pic.as_ref()) {
                 Some(key) => s.page.poke(cx, key, if at.is_some() { Poke::Down } else { Poke::Up }),
                 None => Ok(()),
@@ -793,9 +795,10 @@ impl App {
     }
 
     fn scroll_to(&mut self, n: usize, slot: Slot, y: f32) {
+        let ov = self.screens[n].scale;
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
             let what = s.what.clone();
-            s.page.drag(cx, &what, y - s.rect.y)
+            s.page.drag(cx, &what, s.to_page_y(ov, y))
         });
     }
     fn wheel(&mut self, h: isize, turn: win::Wheel, sx: i32, sy: i32) {
@@ -835,7 +838,8 @@ impl App {
             }
             return;
         }
-        if self.screens[n].surface(slot).is_some_and(|s| s.page.out.leaves.zip(s.local(x, y)).is_some_and(|(r, (x, y))| r.contains(x, y))) {
+        let ov = self.screens[n].scale;
+        if self.screens[n].surface(slot).is_some_and(|s| s.page.out.leaves.zip(s.page_local(ov, x, y)).is_some_and(|(r, (x, y))| r.contains(x, y))) {
             self.turned += turn.delta;
             let steps = self.turned / 120;
             if steps != 0 {
@@ -846,7 +850,7 @@ impl App {
             return;
         }
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
-            let (what, at) = (s.what.clone(), s.local(x, y));
+            let (what, at) = (s.what.clone(), s.page_local(ov, x, y));
             s.page.scroll(cx, &what, at, turn)
         });
         self.hover = None;
@@ -917,12 +921,17 @@ impl App {
         if self.composing() {
             self.cancel_ime();
         }
-        let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
+        let ov = self.screens[n].scale;
+        let Some((local_x, size)) = self.screens[n].surface(slot).and_then(|s| {
+            let (r, q) = s.page.edit(f)?;
+            let px_x = (x - s.rect.x) * (ov / s.scale);
+            Some((px_x - r.x, q))
+        }) else { return };
         let sh = self.gfx.shared.clone();
         let masked = self.st.masked(f);
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
         let shown = if masked { "•".repeat(t.len()) } else { t.text.clone() };
-        t.place(sh.char_at(&shown, size, 400, x - left), select);
+        t.place(sh.char_at(&shown, size, 400, local_x), select);
         self.dirty |= topic::EDIT;
     }
     /// Typing into a field; `true` when it changed the text.
@@ -1275,7 +1284,7 @@ impl App {
         if self.st.field.is_some() {
             if let Some((n, slot)) = self.front() {
                 let s = &self.screens[n];
-                if let Some(r) = s.surface(slot).and_then(|f| Some(f.page.caret()?.offset(f.rect.x, f.rect.y))) {
+                if let Some(r) = s.surface(slot).and_then(|f| Some(f.to_overlay_rect(s.scale, f.page.caret()?))) {
                     let r = crate::surface::px(r, s.scale);
                     win::caret(s.input, r.x as i32 - s.input_bounds.0, r.y as i32 - s.input_bounds.1, r.h as i32);
                 }

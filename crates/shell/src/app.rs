@@ -1373,8 +1373,8 @@ impl App {
                 if self.game {
                     self.after(Tick::Windows, 40);
                 }
-                // 前景視窗切換時立即重估工作列不覆蓋例外規則，確保切離例外軟體後工作列即刻滑回
-                if !self.st.ext.non_overlay_rules.is_empty() {
+                // 前景視窗切換時立即重估工作列不覆蓋例外規則與底緣 2px 無縫遮色層
+                if !self.st.ext.non_overlay_rules.is_empty() || taskbar::hidden() {
                     self.after(Tick::Look, 40);
                 }
             }
@@ -1937,12 +1937,16 @@ impl App {
             }
         }
         self.apply_non_overlay_rules(front, &behind);
+        let hide_seam_ok = taskbar::hidden() && self.st.cfg.bar.edge == Edge::Bottom && !self.run.hands_off;
         for s in &mut self.screens {
             // What is full screen has no bar next to it.
-            let filled = self.st.cfg.bar.backing == Backing::Filled && !covered.contains(&s.m.id) && self.st.wins.iter().any(|w| !w.minimized && wins::fills(w.hwnd, s.m.id));
+            let fills_screen = self.st.wins.iter().any(|w| !w.minimized && wins::fills(w.hwnd, s.m.id));
+            let filled = self.st.cfg.bar.backing == Backing::Filled && !covered.contains(&s.m.id) && fills_screen;
             if std::mem::replace(&mut s.filled, filled) != filled {
                 self.dirty |= topic::VIEW;
             }
+            // 有最大化／填滿視窗且非全螢幕獨佔時，以 2px 底緣無縫遮色層消除 Chromium ABS_AUTOHIDE 白線
+            s.sync_seam(hide_seam_ok && !covered.contains(&s.m.id) && fills_screen, false);
         }
         let front_is_game = !covered.is_empty() && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();

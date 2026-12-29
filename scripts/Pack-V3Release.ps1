@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.2：緊急修復 v3.7.1 取消 ABS_AUTOHIDE 後與 Windows Explorer 互搶工作區導致最大化視窗跳動與底部留白的問題；保留自動重啟更新、開機自啟動遷移、HEIC 自動轉 JPG、切換視窗工作列恢復與 v3.7.0 全部功能。"
+    [string]$Changelog = "Veyntic v3.7.3：新增螢幕底緣 2px 無縫遮色層徹底消除 Chromium/Antigravity 淺色白線（不影響 ABS_AUTOHIDE 零跳動），並將「大小」縮放與主選單／彈出面板分離（選單永遠維持原生 100% DPI 清晰不縮小不變糊）。"
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +31,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($cargoToml -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "3.7.2"
+        $Version = "3.7.3"
     }
 }
 

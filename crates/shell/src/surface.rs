@@ -875,42 +875,60 @@ pub struct Surface {
     pub glass: Glass,
     pub page: Page,
     old: Vec<(Page, Instant)>,
-    /// Where it is or is heading, in units of the interface.
+    /// Where it is or is heading, in overlay logical units (`Overlay::scale`).
     pub rect: Rect,
+    /// 本 Surface 內部繪製使用的 DPI 縮放比例（工作列島嶼跟隨「大小」設定，所有選單／主面板固定使用原生 `m.scale` 保持字體清晰不變小）。
+    pub scale: f32,
 }
 
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
-    pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
+    /// `r` 為 overlay 邏輯座標（`overlay_scale`），`cx.scale` 為本 Surface 實際繪製縮放比例。
+    pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32), overlay_scale: f32) -> Result<Surface> {
         let glass = Glass::new(cx.gfx, overlay)?;
         if matches!(what, What::Menu(_)) {
             glass.over()?;
         }
         glass.style(style, &cx.st.pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
-        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
-        s.glass.move_to(s.shape(cx, r), None)?;
-        s.page.paint(cx, &s.glass, what, r, false)?;
+        let k = overlay_scale / cx.scale;
+        let page_r = rect(r.x * k, r.y * k, r.w * k, r.h * k);
+        let mut s = Surface {
+            what: what.clone(),
+            key: views::key(cx.st, what),
+            swapped: false,
+            page: Page::new(cx, &glass)?,
+            glass,
+            old: vec![],
+            rect: r,
+            scale: cx.scale,
+        };
+        s.glass.move_to(s.shape(cx, r, page_r.h, overlay_scale), None)?;
+        s.page.paint(cx, &s.glass, what, page_r, false)?;
         Ok(s)
     }
-    fn shape(&self, cx: &Cx, r: Rect) -> Shape {
-        Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
+    fn shape(&self, cx: &Cx, r: Rect, page_h: f32, overlay_scale: f32) -> Shape {
+        Shape { rect: px(r, overlay_scale), radius: views::radius(&self.what, page_h) * cx.scale }
     }
-    /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
-    pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
+    /// Show `what` at `r` (in `overlay_scale` units). Paints only when `dirty` touches what is shown.
+    pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>, overlay_scale: f32) -> Result<()> {
         let key = views::key(cx.st, what);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
-        if change == views::Change::InPlace && other && !views::flows(&self.what, what) {
+        let rescaled = (self.scale - cx.scale).abs() > f32::EPSILON;
+        if change == views::Change::InPlace && (other && !views::flows(&self.what, what) || rescaled) {
             change = views::Change::Page;
         }
         self.what = what.clone();
-        let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
+        self.scale = cx.scale;
+        let k = overlay_scale / cx.scale;
+        let page_r = rect(r.x * k, r.y * k, r.w * k, r.h * k);
+        let sized = (px(page_r, cx.scale).w, px(page_r, cx.scale).h) != (self.page.size.w, self.page.size.h);
         if change == views::Change::Content {
             // The chrome is painted again where it stands; only the list cross-fades.
             self.key = key;
             self.swapped = true;
-            self.page.paint(cx, &self.glass, what, r, true)?;
+            self.page.paint(cx, &self.glass, what, page_r, true)?;
         } else if change == views::Change::Page {
             self.key = key;
             let ring = self.page.ring.as_ref().and_then(|f| f.at());
@@ -918,15 +936,15 @@ impl Surface {
             let mut fill = || -> Result<()> {
                 // The selection frame crosses over from the old page.
                 if let Some(at) = ring {
-                    let f = Frame::new(cx.gfx, (px(r, cx.scale).w, px(r, cx.scale).h), (2.0 * cx.scale).round(), cx.st.pal.accent)?;
+                    let f = Frame::new(cx.gfx, (px(page_r, cx.scale).w, px(page_r, cx.scale).h), (2.0 * cx.scale).round(), cx.st.pal.accent)?;
                     f.go(at, 12.0 * cx.scale, None, Duration::ZERO)?;
                     next.root.Children()?.InsertAtTop(&f.visual)?;
-                    next.size = px(r, cx.scale);
+                    next.size = px(page_r, cx.scale);
                     self.glass.pin(&next.root, next.size.w, next.size.h)?;
                     self.glass.pin(&next.above, next.size.w, next.size.h)?;
                     next.ring = Some(f);
                 }
-                next.paint(cx, &self.glass, what, r, false)
+                next.paint(cx, &self.glass, what, page_r, false)
             };
             // Half a page must not stay behind.
             fill().inspect_err(|_| next.remove(&self.glass))?;
@@ -951,19 +969,21 @@ impl Surface {
             self.old.push((was, Instant::now() + out));
             entered.and(left)?;
         } else if sized || other || dirty & views::topics(what) != 0 {
-            self.page.paint(cx, &self.glass, what, r, false)?;
+            self.page.paint(cx, &self.glass, what, page_r, false)?;
         }
         self.rect = r;
-        self.glass.move_to(self.shape(cx, r), spring)
+        self.glass.move_to(self.shape(cx, r, page_r.h, overlay_scale), spring)
     }
     /// Colours or sizes changed: start over, without a transition.
-    pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
+    pub fn redo(&mut self, cx: &Cx, style: &GlassStyle, overlay_scale: f32) -> Result<()> {
         self.glass.style(style, &cx.st.pal)?;
         for (p, _) in self.old.drain(..) {
             p.remove(&self.glass);
         }
+        let k = overlay_scale / cx.scale;
+        let page_r = rect(self.rect.x * k, self.rect.y * k, self.rect.w * k, self.rect.h * k);
         let mut next = Page::new(cx, &self.glass)?;
-        next.paint(cx, &self.glass, &self.what, self.rect, false).inspect_err(|_| next.remove(&self.glass))?;
+        next.paint(cx, &self.glass, &self.what, page_r, false).inspect_err(|_| next.remove(&self.glass))?;
         if let (Some(b), Some(old)) = (&mut next.body, &self.page.body) {
             b.resume(cx, &self.what, old.scroll).inspect_err(|_| next.remove(&self.glass))?;
         }
@@ -972,6 +992,22 @@ impl Surface {
         }
         std::mem::replace(&mut self.page, next).remove(&self.glass);
         Ok(())
+    }
+    /// A point of the overlay as a point of the page (in `self.scale` page units), if it is on this glass.
+    pub fn page_local(&self, overlay_scale: f32, x: f32, y: f32) -> Option<(f32, f32)> {
+        self.rect.contains(x, y).then(|| {
+            let k = overlay_scale / self.scale;
+            ((x - self.rect.x) * k, (y - self.rect.y) * k)
+        })
+    }
+    /// 將本頁座標（`self.scale`）轉回 overlay 邏輯座標（`overlay_scale`）。
+    pub fn to_overlay_rect(&self, overlay_scale: f32, page_r: Rect) -> Rect {
+        let k = self.scale / overlay_scale;
+        rect(self.rect.x + page_r.x * k, self.rect.y + page_r.y * k, page_r.w * k, page_r.h * k)
+    }
+    /// 將 overlay Y 座標轉成相對於本頁頂端的 page Y 座標。
+    pub fn to_page_y(&self, overlay_scale: f32, overlay_y: f32) -> f32 {
+        (overlay_y - self.rect.y) * (overlay_scale / self.scale)
     }
     /// A point of the overlay as a point of the page, if it is on this glass.
     pub fn local(&self, x: f32, y: f32) -> Option<(f32, f32)> {
