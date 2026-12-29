@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.1：徹底根除螢幕底部 2px 白線（改用 SPI_SETWORKAREA 取代 ABS_AUTOHIDE）、修復更新完成後無法自動重啟、自動遷移開機自啟動登錄檔，並保留 v3.7.0 全部功能。"
+    [string]$Changelog = "Veyntic v3.7.2：緊急修復 v3.7.1 取消 ABS_AUTOHIDE 後與 Windows Explorer 互搶工作區導致最大化視窗跳動與底部留白的問題；保留自動重啟更新、開機自啟動遷移、HEIC 自動轉 JPG、切換視窗工作列恢復與 v3.7.0 全部功能。"
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +31,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($cargoToml -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "3.7.1"
+        $Version = "3.7.2"
     }
 }
 

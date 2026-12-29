@@ -224,34 +224,6 @@ static RETURNED: AtomicBool = AtomicBool::new(true);
 pub fn hidden() -> bool {
     note().exists()
 }
-/// 計算單一螢幕扣除工作列預留帶後的期望工作區矩形（`height == 0` 代表完整螢幕，不觸發 `ABS_AUTOHIDE`）。
-pub fn desired_work_area(m: &crate::util::Monitor, top: bool, height: i32) -> RECT {
-    let h = height.max(0).min(m.h / 2);
-    if top {
-        RECT { left: m.x, top: m.y + h, right: m.x + m.w, bottom: m.y + m.h }
-    } else {
-        RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h - h }
-    }
-}
-
-/// 透過 `SPI_SETWORKAREA` 直接設定指定螢幕的工作區（取代將原生工作列切為 `ABS_AUTOHIDE`），
-/// 徹底避免 Chromium／Electron（如 Antigravity、Chrome、VS Code）因 `ABM_GETAUTOHIDEBAR` 而在螢幕最底緣留下 2px 白線。
-pub fn claim_work_area(m: &crate::util::Monitor, top: bool, height: i32) {
-    let mut rc = desired_work_area(m, top, height);
-    ask(move || unsafe {
-        let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut rc as *mut RECT).cast()), SPIF_SENDCHANGE);
-    });
-}
-
-fn expand_all_work_areas() {
-    for m in crate::util::monitors() {
-        let mut rc = desired_work_area(&m, false, 0);
-        unsafe {
-            let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some((&mut rc as *mut RECT).cast()), SPIF_SENDCHANGE);
-        }
-    }
-}
-
 pub fn hide() {
     ask(|| {
         let state = (!hidden()).then(state);
@@ -264,13 +236,8 @@ pub fn hide() {
             cover_one(h);
         }
         clear_all();
-        // 關閉 Windows 原生 ABS_AUTOHIDE（原設定已備份於 taskbar.txt，退出時完整還原），
-        // 改以 SPI_SETWORKAREA 釋放螢幕空間，避免 Chromium/Electron 最大化視窗於底緣裁出 2px 白線。
-        if self::state() & ABS_AUTOHIDE != 0 {
-            set_state(ABS_ALWAYSONTOP);
-        }
+        set_state(ABS_AUTOHIDE);
         clear_all();
-        expand_all_work_areas();
     });
 }
 /// Hide what Explorer has made anew, such as the taskbar of another screen.
@@ -292,12 +259,11 @@ pub fn cover_again() {
     ask(|| {
         if !RETURNED.load(SeqCst) && hidden() {
             clear_all();
-            // 確保 Explorer 重啟後不處於 ABS_AUTOHIDE，並重新取回完整工作區。
-            if state() & ABS_AUTOHIDE != 0 {
-                set_state(ABS_ALWAYSONTOP);
+            // Being told makes Explorer arrange its taskbars anew, and it may show one of them again over that.
+            if state() & ABS_AUTOHIDE == 0 {
+                set_state(ABS_AUTOHIDE);
                 clear_all();
             }
-            expand_all_work_areas();
         }
     });
 }
@@ -326,14 +292,7 @@ pub fn restore() {
     };
     show();
     bars.iter().for_each(|h| solid(*h));
-    let orig = t.trim().parse().unwrap_or(ABS_ALWAYSONTOP);
-    if orig & ABS_AUTOHIDE == 0 {
-        // 透過狀態切換促使 Explorer 立即重新計算並恢復原生工作列的 48px 工作區保留帶
-        set_state(ABS_AUTOHIDE);
-        set_state(orig);
-    } else {
-        set_state(orig);
-    }
+    set_state(t.trim().parse().unwrap_or(ABS_ALWAYSONTOP));
     // Not before Explorer has answered. If it never does, there still is something for the guard to go by.
     let _ = std::fs::remove_file(note());
     // Another copy that is still running may have hidden it in the meantime.
@@ -405,11 +364,6 @@ impl Strip {
         Strip { hwnd }
     }
     pub fn set(&self, m: &crate::util::Monitor, top: bool, height: i32) {
-        if hidden() {
-            // 原生工作列未切為 ABS_AUTOHIDE，直接透過 SPI_SETWORKAREA 精準保留 Veyntic 工作列高度，避免雙重扣除 48px
-            claim_work_area(m, top, height);
-            return;
-        }
         let rc = strip_rect(m, top, height);
         let edge = if top { ABE_TOP } else { ABE_BOTTOM };
         let hwnd = self.hwnd;
@@ -483,10 +437,6 @@ mod tests {
         let m = crate::util::Monitor { id: 1, name: String::new(), x: -1920, y: 120, w: 1920, h: 1200, scale: 1.0, primary: false };
         let bottom = strip_rect(&m, false, 60);
         assert_eq!((bottom.left, bottom.top, bottom.right, bottom.bottom), (-1920, 1260, 0, 1320));
-        let full = desired_work_area(&m, false, 0);
-        assert_eq!((full.left, full.top, full.right, full.bottom), (-1920, 120, 0, 1320));
-        let reserved = desired_work_area(&m, false, 60);
-        assert_eq!((reserved.left, reserved.top, reserved.right, reserved.bottom), (-1920, 120, 0, 1260));
         let top = strip_rect(&m, true, 60);
         assert_eq!((top.left, top.top, top.right, top.bottom), (-1920, 120, 0, 180));
 
