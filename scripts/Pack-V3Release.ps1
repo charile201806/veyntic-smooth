@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.3：新增螢幕底緣 2px 無縫遮色層徹底消除 Chromium/Antigravity 淺色白線（不影響 ABS_AUTOHIDE 零跳動），並將「大小」縮放與主選單／彈出面板分離（選單永遠維持原生 100% DPI 清晰不縮小不變糊）。"
+    [string]$Changelog = "Veyntic v3.7.4：於執行檔內嵌高解析度 7 尺寸 Veyntic 專屬圖示（免 rc.exe／windres，開始功能表與檔案總管立即可見），並於快速設定「背景執行中」首位加入 Veyntic 圖示（左鍵設定／右鍵選單）。"
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +31,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($cargoToml -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "3.7.3"
+        $Version = "3.7.4"
     }
 }
 

@@ -40,6 +40,20 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     s.tip = Some(tip);
     ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
 }
+
+/// 在「背景執行中」區塊首位顯示 Veyntic 自身圖示：左鍵開啟設定、右鍵開啟工作列選單。
+fn veyntic_tray_icon(ui: &mut Ui, q: Rect) {
+    let tip = format!("{} v{}（左鍵設定 · 右鍵選單）", smooth_core::APP, env!("CARGO_PKG_VERSION"));
+    let s = ui.spot(q, &tip, 11.0, Act::Open(What::Settings(Page::General)));
+    s.alt = Act::Open(What::Menu(Menu::Bar));
+    s.tip = Some(tip);
+    let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    if !exe.is_empty() && smooth_platform::apps::has_icon(&exe) {
+        ui.picture(&IconRef::App(exe), q.center(20.0, 20.0));
+    } else {
+        super::welcome::mark(ui, q.center(20.0, 20.0));
+    }
+}
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     let all = || st.screens.first().filter(|_| st.cfg.quick.all_screens);
     st.screens.iter().find(|s| s.monitor == ctx.monitor).or_else(all)
@@ -157,10 +171,8 @@ fn small_height(st: &State) -> f32 {
 
 /// The icons in the background, and the last row.
 fn foot_height(st: &State) -> f32 {
-    match tray(st).len().div_ceil(TRAY_COLS) {
-        0 => 36.0,
-        rows => 28.0 + rows as f32 * 42.0 + 8.0 + 36.0,
-    }
+    let rows = (tray(st).len() + 1).div_ceil(TRAY_COLS);
+    28.0 + rows as f32 * 42.0 + 8.0 + 36.0
 }
 
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
@@ -433,15 +445,23 @@ fn main(ui: &mut Ui, mut a: Rect) {
         small_tiles(ui, area);
     }
     let icons = tray(st);
-    if !icons.is_empty() {
+    {
         let mut heading = a.cut_top(28.0).inset(4.0, 0.0);
-        let label = tr("Pin icons");
-        let width = ui.p.measure(label, 13.0, 600) + 40.0;
-        ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
+        if !icons.is_empty() {
+            let label = tr("Pin icons");
+            let width = ui.p.measure(label, 13.0, 600) + 40.0;
+            ui.button(heading.cut_right(width), Some(g::PIN), label, Kind::Normal, Act::Open(What::Quick(Quick::Tray)));
+        }
         ui.text(tr("In the background"), heading, 12.5, 600, c.dim);
-        for row in icons.chunks(TRAY_COLS) {
-            for (i, r) in row.iter().zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
-                tray_icon(ui, *i, r.center(38.0, 38.0));
+        let mut entries: Vec<Option<usize>> = Vec::with_capacity(icons.len() + 1);
+        entries.push(None);
+        entries.extend(icons.into_iter().map(Some));
+        for row in entries.chunks(TRAY_COLS) {
+            for (item, r) in row.iter().zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
+                match item {
+                    None => veyntic_tray_icon(ui, r.center(38.0, 38.0)),
+                    Some(i) => tray_icon(ui, *i, r.center(38.0, 38.0)),
+                }
             }
         }
         a.cut_top(8.0);

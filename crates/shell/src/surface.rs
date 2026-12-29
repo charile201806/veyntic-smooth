@@ -1009,10 +1009,6 @@ impl Surface {
     pub fn to_page_y(&self, overlay_scale: f32, overlay_y: f32) -> f32 {
         (overlay_y - self.rect.y) * (overlay_scale / self.scale)
     }
-    /// A point of the overlay as a point of the page, if it is on this glass.
-    pub fn local(&self, x: f32, y: f32) -> Option<(f32, f32)> {
-        self.rect.contains(x, y).then_some((x - self.rect.x, y - self.rect.y))
-    }
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         let glass = &self.glass;
         self.old.retain(|(p, t)| {
