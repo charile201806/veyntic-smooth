@@ -1,35 +1,29 @@
-# Veyntic v3.7.0 發行說明
+# Veyntic v3.7.1 發行說明
 
-**版本**：`v3.7.0`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
+**版本**：`v3.7.1`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
 
 ---
 
-## 本版重點（v3.7.0 升級衝刺）
+## v3.7.1 關鍵修復
 
-1. **快傳三合一（文字／照片／檔案）**
-   - 新增純 Rust Win32 剪貼簿讀取（文字與圖片 `CF_DIB`/`CF_DIBV5` → 無依賴 PNG）。
-   - Web Drop 手機行動網頁升級：支援圖片內嵌縮圖預覽與下載原圖、文字一鍵複製，以及手機端選取照片／檔案／傳送文字上傳區。
-   - 主面板快傳卡補齊 `[傳檔案]` `[傳照片]` `[傳文字]` 與 `[貼上剪貼簿]`。
-2. **可選隱藏 Windows 原生右下角通知橫幅**
-   - 採用非破壞性 Win32 `SetWinEventHook(EVENT_OBJECT_SHOW)` 隱藏原生右下角通知彈窗（**絕不修改 `ToastEnabled` 登錄檔**），通知照常完整送達 Veyntic 底部膠囊。
-3. **品牌獨立化為 `Veyntic`**
-   - 全面更新使用者可見名稱、視窗標題、托盤提示與繁中語系為 `Veyntic`，歡迎頁換上全新 **Veyntic 幾何標誌**。
-   - 獨立設定目錄升級為 `%LOCALAPPDATA%\Veyntic\`，首次啟動自動自 `%LOCALAPPDATA%\Smooth\` 一次性無痛遷移既有排版與待辦（不刪原檔）。
-   - 設定頁「關於」保留完整 GNU GPLv3 上游歸屬聲明。
-4. **修復即時字幕「開啟後沒有視窗」問題**
-   - 修正懸浮字幕條初始 `last_voice` 過期導致一開啟即 `alpha = 0` 的問題。
-   - 開啟瞬間即刻顯示清晰圓角毛玻璃狀態視窗（含連線中、已連線與清楚中文錯誤訊息），並依據 `SPI_GETWORKAREA` 確保視窗位於可見工作區內。
-5. **AI 額度監控新增 Antigravity**
-   - 提供合法乾淨的本機 `antigravity-quota.json` 讀寫與手動校準介面（絕不探測未公開私有介面），可顯示於懸浮列 AI 額度島嶼。
-6. **播放音樂即時同步歌詞**
-   - 雙軌按需啟停：相容既有瀏覽器擴充（`127.0.0.1:47391`）推送，或免外掛自動透過公開 **LRCLIB API** 查詢同步 LRC 歌詞，於底部媒體膠囊副標行（鎖高不變大）與主面板媒體卡即時同步顯示。
-7. **真正的液態玻璃（Liquid Glass）外觀**
-   - 啟用 `Backdrop::Live` 即時背景模糊與色彩鮮活度增強，大幅降低遮蔽型霧白底色不透明度，並繪製雙角度菲涅耳高光邊框（Specular Fresnel Rim）與頂部微折射光帶，套用於工作列島嶼與主面板卡片。
-8. **體驗與穩定度修復**
-   - **消除螢幕底部白線**：移除底緣 `input` 感應帶視窗多餘的 HostBackdrop 與 DWM 邊框繪製，並於隱藏 Windows 11 原生工作列時同步套用 DWM 去邊框／隱形（退出時完整還原）。
-   - **快傳 HEIC 自動轉 JPG**：LocalSend 與掃碼快傳收到手機 `.heic` / `.heif` 照片時，自動以 Windows WIC 依 EXIF 方向轉成通用 `.jpg`（品質 92%，可於設定頁開關，轉換失敗時保留原檔）。
-   - **例外隱藏工作列切換視窗即恢復**：修正設定特定軟體（如 Antigravity）隱藏工作列後，未最小化即無法於切換至其他視窗或桌面時滑回的問題。
+1. **徹底根除螢幕最底部 2px 白線（`#F3F3F3`）**
+   - 原本隱藏 Windows 原生工作列時將其切為 `ABS_AUTOHIDE`，會觸發 Chromium／Electron 視窗（Antigravity、Chrome、Edge、VS Code 等）最大化時於底緣裁出 2px 非工作區白線。
+   - 現改為關閉 `ABS_AUTOHIDE` 並直接透過 `SPI_SETWORKAREA` 精準管理螢幕工作區，最大化視窗完整貼合螢幕底緣零白線；退出程式或崩潰時仍完整還原原本工作列與自動隱藏狀態。
+2. **修復線上更新完成後不會自動重啟的問題**
+   - `veyntic-guard` 新增「更名閃避執行中檔案（`*.old`）＋ 延長 5 秒重試」機制，徹底解決原本被 `--watch` 背景守護行程鎖定執行檔而導致覆寫失敗、未自動啟動新版的問題，並自動清理舊 `.old` 檔案。
+   - 支援舊版以 `smooth.exe` 檔名安裝的使用者原地升級並以脫離程序方式穩定重啟。
+3. **修復開機自動啟動遷移**
+   - 啟動時自動將舊版 `HKCU\...\Run\Smooth` 鍵值無痛遷移至 `Veyntic` 並修正指向最新 `Veyntic.exe` 路徑；關閉自啟動時同步清理舊鍵值不留殘餘。
+
+---
+
+## 完整包含 v3.7.0 升級重點
+
+- **快傳三合一（文字／照片／檔案）與 HEIC 自動轉 JPG**：支援剪貼簿截圖／文字直傳，以及手機透過 LocalSend 或掃碼快傳送來的 `.heic`／`.heif` 照片自動以 Windows WIC 依 EXIF 正確方向轉為通用 `.jpg`（品質 92%，設定頁可開關）。
+- **例外軟體隱藏工作列切換視窗即恢復**：改為依前景焦點視窗判定，切換至其他視窗或桌面立即滑回工作列。
+- **真正的液態玻璃（Liquid Glass）外觀**：支援關閉 Windows 透明效果時自動以桌布折射模糊＋雙角度菲涅耳高光邊框維持晶透質感。
+- **品牌獨立為 `Veyntic`（嚴守 GPLv3 歸屬）**、**可選隱藏原生右下角通知橫幅**、**即時字幕視窗修復**、**Antigravity AI 額度**與**播放音樂即時同步歌詞**。
 
 ---
 
@@ -37,6 +31,6 @@
 
 | 檔案名稱 | 大小 | SHA-256 |
 | :--- | :--- | :--- |
-| `Veyntic-win-v3.7.0-rust-x64.zip` | `2,446,316 bytes`（2.33 MB） | `9d06eb7b4892f49596f5e2179697fe8b1e85f9f66ce911982a33019b221dd19c` |
+| `Veyntic-win-v3.7.1-rust-x64.zip` | `2,450,801 bytes`（2.34 MB） | `d15af83559c928151116585b3eb77b017cf55a65f258b4ceca1f4a7e795966c2` |
 
 壓縮包內含：`Veyntic.exe`、`veyntic-guard.exe`、`LICENSE`（GNU GPLv3）、`NOTICE`。

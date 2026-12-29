@@ -6,12 +6,16 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Threading::{
+    OpenProcess, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+    PROCESS_SYNCHRONIZE,
+};
 
 /// 升級與備份時絕不覆蓋或搬移的受保護資料夾名稱（小寫比對）
 const PROTECTED_DIRS: &[&str] = &[
@@ -96,7 +100,46 @@ fn is_protected_dir_name(name: &str) -> bool {
     PROTECTED_DIRS.iter().any(|p| *p == lower)
 }
 
-/// 遞迴複製目錄中的檔案（跳過受保護目錄），附帶重試以避開防毒或暫時鎖定
+/// 安全覆寫單一檔案（針對 Windows 正在執行或被 `--watch` 守護程序佔用的 `.exe`）：
+/// 1. 先嘗試直接覆寫（最多 3 次快速重試）；
+/// 2. 若仍被檔案鎖定，利用 Windows 允許「更名執行中檔案」的特性將舊檔移為 `*.old` 後立即寫入新檔；
+/// 3. 最後再重試最多 20 次（總計 5 秒）等待背景 `--watch` 程序釋放鎖定。
+fn copy_single_file_with_retry(src_path: &Path, dst_path: &Path) -> Result<(), String> {
+    let mut last_err = None;
+    for attempt in 0..20 {
+        match fs::copy(src_path, dst_path) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                // 第 3 次嘗試失敗後，嘗試將鎖定中的舊檔更名移開（Windows 允許更名執行中的 exe）
+                if attempt == 2 && dst_path.exists() {
+                    if let Some(name) = dst_path.file_name().and_then(|n| n.to_str()) {
+                        let aside = dst_path.with_file_name(format!("{name}.old"));
+                        let _ = fs::remove_file(&aside);
+                        if fs::rename(dst_path, &aside).is_ok() {
+                            if fs::copy(src_path, dst_path).is_ok() {
+                                return Ok(());
+                            }
+                            // 複製失敗時把舊檔還原回去，避免留下空缺
+                            let _ = fs::rename(&aside, dst_path);
+                        }
+                    }
+                }
+                last_err = Some(e);
+                if attempt < 19 {
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "複製檔案失敗（{} -> {}）：{}",
+        src_path.display(),
+        dst_path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+/// 遞迴複製目錄中的檔案（跳過受保護目錄），附帶重試與更名閃避以避開 `--watch` 或防毒暫時鎖定
 pub fn copy_app_files_with_retry(src: &Path, dst: &Path) -> Result<usize, String> {
     if !src.exists() {
         return Err(format!("來源目錄不存在：{}", src.display()));
@@ -117,30 +160,8 @@ pub fn copy_app_files_with_retry(src: &Path, dst: &Path) -> Result<usize, String
             }
             copied += copy_app_files_with_retry(&src_path, &dst_path)?;
         } else if src_path.is_file() {
-            let mut last_err = None;
-            for attempt in 0..5 {
-                match fs::copy(&src_path, &dst_path) {
-                    Ok(_) => {
-                        last_err = None;
-                        copied += 1;
-                        break;
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        if attempt < 4 {
-                            thread::sleep(Duration::from_millis(250));
-                        }
-                    }
-                }
-            }
-            if let Some(err) = last_err {
-                return Err(format!(
-                    "複製檔案失敗（{} -> {}）：{}",
-                    src_path.display(),
-                    dst_path.display(),
-                    err
-                ));
-            }
+            copy_single_file_with_retry(&src_path, &dst_path)?;
+            copied += 1;
         }
     }
 
@@ -199,6 +220,14 @@ pub fn execute_upgrade(plan: &UpgradePlan) -> Result<Option<u32>, String> {
     // 將暫存的新版檔案寫入目標目錄
     copy_app_files_with_retry(&plan.staging_dir, &plan.target_dir)?;
 
+    // 若使用者安裝的主執行檔名不是 Veyntic.exe（例如舊版安裝的 smooth.exe），
+    // 且更新包僅提供 Veyntic.exe，同步將新版 Veyntic.exe 寫入原主執行檔名確保原地升級生效
+    let expected_stage_exe = plan.staging_dir.join(&plan.exe_name);
+    let fallback_stage_exe = plan.staging_dir.join("Veyntic.exe");
+    if !expected_stage_exe.exists() && fallback_stage_exe.exists() {
+        copy_single_file_with_retry(&fallback_stage_exe, &plan.target_dir.join(&plan.exe_name))?;
+    }
+
     // 寫入健康檢查狀態
     let state = BootState {
         arch: plan.target_arch.clone(),
@@ -209,9 +238,15 @@ pub fn execute_upgrade(plan: &UpgradePlan) -> Result<Option<u32>, String> {
     save_boot_state(&plan.data_root, &state)?;
 
     if plan.launch_after {
-        let exe_path = plan.target_dir.join(&plan.exe_name);
+        let primary_exe = plan.target_dir.join(&plan.exe_name);
+        let exe_path = if primary_exe.exists() {
+            primary_exe
+        } else {
+            plan.target_dir.join("Veyntic.exe")
+        };
         let child = Command::new(&exe_path)
             .current_dir(&plan.target_dir)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0)
             .spawn()
             .map_err(|e| format!("啟動新版主程式失敗（{}）：{}", exe_path.display(), e))?;
         let new_pid = child.id();
@@ -273,6 +308,7 @@ pub fn execute_rollback(plan: &RollbackPlan) -> Result<Option<u32>, String> {
         let exe_path = plan.target_dir.join(&plan.exe_name);
         let child = Command::new(&exe_path)
             .current_dir(&plan.target_dir)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0)
             .spawn()
             .map_err(|e| format!("重啟 v2 主程式失敗（{}）：{}", exe_path.display(), e))?;
         return Ok(Some(child.id()));

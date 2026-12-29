@@ -370,6 +370,16 @@ impl Overlay {
     pub fn reserve(&mut self, st: &State, on: bool) {
         if !on {
             self.forget_strip();
+            // 若已隱藏原生工作列且不預留工作列空間，確保螢幕工作區完整填滿（不留下原生 48px 缺口）
+            if smooth_platform::taskbar::hidden() {
+                if let Some(work) = smooth_platform::taskbar::work_area(self.m.id) {
+                    let full = (self.m.x, self.m.y, self.m.x + self.m.w, self.m.y + self.m.h);
+                    if work != full {
+                        smooth_platform::taskbar::claim_work_area(&self.m, false, 0);
+                        self.strip_at = Some(Instant::now());
+                    }
+                }
+            }
             return;
         }
         let height = (layout::strip(st) * self.scale).round() as i32;
@@ -379,14 +389,30 @@ impl Overlay {
     /// Reserve the strip again if Explorer dropped it from this screen's work area. As a new one, since the old one may still
     /// be on Explorer's list without counting.
     pub fn check_strip(&mut self, st: &State) {
-        if self.strip.is_none() || self.strip_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        if self.strip_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        let Some(work) = smooth_platform::taskbar::work_area(self.m.id) else { return };
+        if self.strip.is_none() {
+            // 不預留工作列空間時，若 Explorer 偷偷把工作區縮回原生 48px，重新展開至全螢幕
+            if smooth_platform::taskbar::hidden() {
+                let full = (self.m.x, self.m.y, self.m.x + self.m.w, self.m.y + self.m.h);
+                if work != full {
+                    smooth_platform::taskbar::claim_work_area(&self.m, false, 0);
+                    self.strip_at = Some(Instant::now());
+                }
+            }
             return;
         }
         let height = (layout::strip(st) * self.scale).round() as i32;
         let top = st.cfg.bar.edge == Edge::Top;
-        let Some(work) = smooth_platform::taskbar::work_area(self.m.id) else { return };
-        if ask_again(&mut self.strip_tries, smooth_platform::taskbar::strip_uncovered(work, &self.m, top, height)) {
-            self.strip = None;
+        let want = smooth_platform::taskbar::desired_work_area(&self.m, top, height);
+        let mismatch = smooth_platform::taskbar::hidden()
+            && work != (want.left, want.top, want.right, want.bottom);
+        if mismatch || ask_again(&mut self.strip_tries, smooth_platform::taskbar::strip_uncovered(work, &self.m, top, height)) {
+            if !smooth_platform::taskbar::hidden() {
+                self.strip = None;
+            }
             self.reserve(st, true);
         }
     }

@@ -373,6 +373,9 @@ impl App {
         st.screen = store::load(&file(SCREEN));
         st.habits = store::load(&file(HABITS));
         st.battery = power::battery();
+        if !run.trial && !run.hands_off {
+            crate::install::migrate_autostart();
+        }
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         st.installed = crate::install::installed();

@@ -31,12 +31,64 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
 }
 
+const LEGACY_APP: &str = "Smooth";
+
+fn startup_disabled(name: &str) -> bool {
+    util::reg_bytes(HKEY_CURRENT_USER, APPROVED, name).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0))
+}
+
+fn unquote_reg_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.split_once('"').map(|(p, _)| p))
+        .unwrap_or_else(|| trimmed.split_whitespace().next().unwrap_or(trimmed));
+    PathBuf::from(inner)
+}
+
+/// 啟動時自動遷移舊版 `Smooth` 開機自啟動登錄檔鍵值至 `Veyntic`，
+/// 並在現有 `Veyntic` 自啟動路徑失效或更名時自動修正為目前執行檔路徑。
+pub fn migrate_autostart() {
+    let cur = exe();
+    if !cur.is_file() {
+        return;
+    }
+    let cur_cmd = format!("\"{}\"", cur.display());
+    let has_current = util::reg_text(HKEY_CURRENT_USER, RUN, APP);
+    let has_legacy = util::reg_text(HKEY_CURRENT_USER, RUN, LEGACY_APP);
+
+    match has_current {
+        Some(existing) if !startup_disabled(APP) => {
+            let recorded = unquote_reg_path(&existing);
+            // 若原本指向已搬移／不存在的舊路徑，或同資料夾從 smooth.exe 升級為 Veyntic.exe，自動修正
+            let same_dir = recorded.parent() == cur.parent();
+            if !recorded.is_file() || (same_dir && recorded != cur) {
+                let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &cur_cmd);
+            }
+            if has_legacy.is_some() {
+                util::reg_delete(HKEY_CURRENT_USER, RUN, LEGACY_APP);
+                util::reg_delete(HKEY_CURRENT_USER, APPROVED, LEGACY_APP);
+            }
+        }
+        None => {
+            if has_legacy.is_some() && !startup_disabled(LEGACY_APP) {
+                util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+                let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &cur_cmd);
+                util::reg_delete(HKEY_CURRENT_USER, RUN, LEGACY_APP);
+                util::reg_delete(HKEY_CURRENT_USER, APPROVED, LEGACY_APP);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn autostart() -> bool {
-    let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
+    !startup_disabled(APP) && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
 }
 pub fn set_autostart(on: bool) -> Done {
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+    util::reg_delete(HKEY_CURRENT_USER, RUN, LEGACY_APP);
+    util::reg_delete(HKEY_CURRENT_USER, APPROVED, LEGACY_APP);
     if on {
         util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
     } else {

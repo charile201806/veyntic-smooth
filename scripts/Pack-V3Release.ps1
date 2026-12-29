@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.0：品牌獨立化、真正的液態玻璃外觀、快傳三合一（文字／照片／檔案）、可選隱藏原生右下角通知、即時字幕狀態視窗修復、Antigravity AI 額度與音樂即時同步歌詞。"
+    [string]$Changelog = "Veyntic v3.7.1：徹底根除螢幕底部 2px 白線（改用 SPI_SETWORKAREA 取代 ABS_AUTOHIDE）、修復更新完成後無法自動重啟、自動遷移開機自啟動登錄檔，並保留 v3.7.0 全部功能。"
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +31,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($cargoToml -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "3.7.0"
+        $Version = "3.7.1"
     }
 }
 
