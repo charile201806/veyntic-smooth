@@ -1,12 +1,16 @@
 //! 跨裝置快傳統一模組（Web Drop 手機掃碼免裝 App 雙向互傳 + LocalSend v2 區網互傳）
 //! 嚴守「按需啟停」原則：關閉時零背景執行緒、零開啟網路連接埠。
 
+pub mod clipboard_media;
 pub mod localsend;
 pub mod qrcode;
 pub mod webdrop;
 
 use std::path::{Path, PathBuf};
 
+pub use clipboard_media::{
+    dib_to_rgba, encode_rgba_to_png, read_clipboard_image_png, read_clipboard_text,
+};
 pub use localsend::{
     LanPeer, LanReceivedItem, LocalSendService, PendingTransferRequest, LOCALSEND_DEFAULT_PORT,
     LOCALSEND_MULTICAST_IP,
@@ -234,6 +238,86 @@ impl TransferManager {
             .find(|p| p.fingerprint == peer_fingerprint)
             .ok_or_else(|| "找不到指定的線上裝置。".to_string())?;
         ls.send_text_to_peer(&peer, text)
+    }
+
+    /// 三合一分享：推送文字至 Web Drop（若指定 `peer_fingerprint` 則同步直傳 LocalSend）
+    pub fn share_text(
+        &self,
+        text: &str,
+        peer_fingerprint: Option<&str>,
+    ) -> Result<String, String> {
+        if text.trim().is_empty() {
+            return Err("分享文字不可為空。".to_string());
+        }
+        let mut did_any = false;
+        if let Some(ref wd) = self.webdrop {
+            wd.add_share_text(text)?;
+            did_any = true;
+        }
+        if let Some(fp) = peer_fingerprint {
+            return self.send_text_to_peer(fp, text);
+        }
+        if did_any {
+            Ok("已將文字加入手機掃碼快傳清單。".to_string())
+        } else {
+            Err("請先啟動跨裝置快傳服務。".to_string())
+        }
+    }
+
+    /// 三合一分享：直接讀取系統剪貼簿文字並分享
+    pub fn share_clipboard_text(&self, peer_fingerprint: Option<&str>) -> Result<String, String> {
+        let text = read_clipboard_text()?;
+        self.share_text(&text, peer_fingerprint)
+    }
+
+    /// 三合一分享：分享本機照片檔案（Web Drop 自動內嵌縮圖預覽；可選直傳 LocalSend）
+    pub fn share_photo_file(
+        &self,
+        path: &Path,
+        peer_fingerprint: Option<&str>,
+    ) -> Result<String, String> {
+        let mut did_any = false;
+        if let Some(ref wd) = self.webdrop {
+            wd.add_share_photo_file(path)?;
+            did_any = true;
+        }
+        if let Some(fp) = peer_fingerprint {
+            return self.send_files_to_peer(fp, &[path.to_path_buf()]);
+        }
+        if did_any {
+            Ok("已將照片加入手機掃碼快傳清單（支援縮圖預覽）。".to_string())
+        } else {
+            Err("請先啟動跨裝置快傳服務。".to_string())
+        }
+    }
+
+    /// 三合一分享：讀取系統剪貼簿圖片（轉為標準 PNG）並分享
+    pub fn share_clipboard_image(&self, peer_fingerprint: Option<&str>) -> Result<String, String> {
+        let png_bytes = read_clipboard_image_png()?;
+        let mut did_any = false;
+        if let Some(ref wd) = self.webdrop {
+            wd.add_share_image_bytes(png_bytes.clone(), "剪貼簿截圖")?;
+            did_any = true;
+        }
+        if let Some(fp) = peer_fingerprint {
+            let temp_png = std::env::temp_dir().join(format!(
+                "veyntic_clip_{}.png",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            std::fs::write(&temp_png, &png_bytes)
+                .map_err(|e| format!("建立暫存圖片失敗：{}", e))?;
+            let res = self.send_files_to_peer(fp, &[temp_png.clone()]);
+            let _ = std::fs::remove_file(&temp_png);
+            return res;
+        }
+        if did_any {
+            Ok("已將剪貼簿圖片加入手機掃碼快傳清單（支援縮圖預覽）。".to_string())
+        } else {
+            Err("請先啟動跨裝置快傳服務。".to_string())
+        }
     }
 }
 

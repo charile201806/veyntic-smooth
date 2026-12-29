@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3（Smooth 核心重構版）：整合跨裝置快傳、智慧省電、即時字幕與自動更新。"
+    [string]$Changelog = "Veyntic v3.7.0：品牌獨立化、真正的液態玻璃外觀、快傳三合一（文字／照片／檔案）、可選隱藏原生右下角通知、即時字幕狀態視窗修復、Antigravity AI 額度與音樂即時同步歌詞。"
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +31,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ($cargoToml -match '(?m)^\s*version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "3.6.0"
+        $Version = "3.7.0"
     }
 }
 

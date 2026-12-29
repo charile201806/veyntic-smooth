@@ -1,0 +1,660 @@
+//! 播放音樂即時同步歌詞雙軌引擎（按需啟停，關閉時零執行緒、零開啟 Port）
+//! 1. 本機迴路橋接伺服器（`127.0.0.1:47391`）：
+//!    相容既有瀏覽器擴充（YouTube / YouTube Music / Spotify 網頁即時字幕與歌詞 JSON 推送）。
+//! 2. 免外掛自動同步 LRC（LRCLIB 公開免費 API）：
+//!    當 SMTC 正在播放且 4 秒內無瀏覽器推送時，每換歌查詢一次 `lrclib.net/api/get`，
+//!    記憶體快取（含查無歌詞之負快取）並解析 `[mm:ss.xx]` 時間戳依播放秒數回傳當句歌詞。
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+
+/// 相容既有瀏覽器擴充功能的本機橋接連接埠
+pub const LYRICS_BRIDGE_PORT: u16 = 47391;
+/// 瀏覽器推送的優先權視窗（4 秒內有推送即優先顯示瀏覽器字幕／歌詞）
+const BRIDGE_PRIORITY_WINDOW: Duration = Duration::from_secs(4);
+
+/// 供 `ui-shell` 顯示於底部媒體膠囊副標行與主面板媒體卡的歌詞快照
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LyricSnapshot {
+    /// 來源（`"youtube"` / `"ytmusic"` / `"spotify"` / `"lrclib"`）
+    pub source: String,
+    /// 目前當句歌詞（主行）
+    pub primary: String,
+    /// 選用翻譯或副行歌詞
+    pub secondary: String,
+    /// 是否為精確時間軸同步歌詞
+    pub is_synced: bool,
+}
+
+/// 單行已解析的 LRC 歌詞
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncedLyricLine {
+    pub seconds: f64,
+    pub order: usize,
+    pub text: String,
+}
+
+struct BridgeCaption {
+    snapshot: LyricSnapshot,
+    active: bool,
+    received_at: Instant,
+}
+
+struct SharedLyricsState {
+    bridge: Option<BridgeCaption>,
+    cache: HashMap<String, Option<Vec<SyncedLyricLine>>>,
+    active_track_key: String,
+    in_flight_key: String,
+    current_pos_secs: f64,
+    playing: bool,
+    last_lrc: Option<LyricSnapshot>,
+}
+
+/// 雙軌即時同步歌詞控制器（Drop 或 `stop()` 時立即關閉監聽與執行緒）
+pub struct LyricsController {
+    running: Arc<AtomicBool>,
+    state: Arc<Mutex<SharedLyricsState>>,
+    bridge_thread: Option<JoinHandle<()>>,
+}
+
+impl Default for LyricsController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LyricsController {
+    /// 建立未啟動的歌詞控制器（零執行緒、零開啟 Port）
+    pub fn new() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(Mutex::new(SharedLyricsState {
+                bridge: None,
+                cache: HashMap::new(),
+                active_track_key: String::new(),
+                in_flight_key: String::new(),
+                current_pos_secs: 0.0,
+                playing: false,
+                last_lrc: None,
+            })),
+            bridge_thread: None,
+        }
+    }
+
+    /// 啟動本機瀏覽器擴充橋接與自動 LRC 查詢
+    pub fn start(&mut self) {
+        if self.running.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let r = Arc::clone(&self.running);
+        let s = Arc::clone(&self.state);
+        self.bridge_thread = thread::Builder::new()
+            .name("veyntic-lyrics-bridge".to_string())
+            .spawn(move || run_bridge_server(r, s))
+            .ok();
+    }
+
+    /// 立即停止歌詞服務並釋放 `127.0.0.1:47391`
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(h) = self.bridge_thread.take() {
+            let _ = h.join();
+        }
+        if let Ok(mut g) = self.state.lock() {
+            g.bridge = None;
+            g.last_lrc = None;
+            g.playing = false;
+        }
+    }
+
+    /// 是否正在運行
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    /// 由 `ui-shell` 餵入 SMTC 目前播放曲目資訊與即時秒數
+    pub fn update_media(
+        &mut self,
+        title: &str,
+        artist: &str,
+        playing: bool,
+        pos_secs: f64,
+        dur_secs: f64,
+    ) {
+        if !self.is_running() {
+            return;
+        }
+        let clean_title = title.trim();
+        let clean_artist = artist.trim();
+        let track_key = if clean_title.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}|{}",
+                clean_artist.to_ascii_lowercase(),
+                clean_title.to_ascii_lowercase()
+            )
+        };
+
+        let should_fetch = {
+            let Ok(mut g) = self.state.lock() else {
+                return;
+            };
+            g.playing = playing;
+            g.current_pos_secs = pos_secs.max(0.0);
+
+            if track_key.is_empty() || !playing {
+                g.last_lrc = None;
+                return;
+            }
+
+            // 瀏覽器擴充在 4 秒內有主動推送時優先使用，免重複打 LRCLIB API
+            let bridge_fresh = g
+                .bridge
+                .as_ref()
+                .map(|b| b.active && b.received_at.elapsed() < BRIDGE_PRIORITY_WINDOW)
+                .unwrap_or(false);
+            if bridge_fresh {
+                return;
+            }
+
+            if g.active_track_key != track_key {
+                g.active_track_key = track_key.clone();
+                g.last_lrc = None;
+            }
+
+            if let Some(cached) = g.cache.get(&track_key).cloned() {
+                g.last_lrc = cached
+                    .as_deref()
+                    .and_then(|lines| find_active_lyric_line(lines, g.current_pos_secs))
+                    .map(|line| LyricSnapshot {
+                        source: "lrclib".to_string(),
+                        primary: line.text.clone(),
+                        secondary: String::new(),
+                        is_synced: true,
+                    });
+                false
+            } else if g.in_flight_key == track_key {
+                false
+            } else {
+                g.in_flight_key = track_key.clone();
+                true
+            }
+        };
+
+        if should_fetch {
+            let s_clone = Arc::clone(&self.state);
+            let r_clone = Arc::clone(&self.running);
+            let t_owned = clean_title.to_string();
+            let a_owned = clean_artist.to_string();
+            let key_owned = track_key;
+            let _ = thread::Builder::new()
+                .name("veyntic-lrclib-fetch".to_string())
+                .spawn(move || {
+                    let fetched = fetch_lrclib_synced(&t_owned, &a_owned, dur_secs);
+                    if !r_clone.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(mut g) = s_clone.lock() {
+                        if g.in_flight_key == key_owned {
+                            g.in_flight_key.clear();
+                        }
+                        if g.cache.len() > 128 {
+                            g.cache.clear();
+                        }
+                        let active_now = g.active_track_key == key_owned;
+                        let pos = g.current_pos_secs;
+                        if active_now {
+                            g.last_lrc = fetched
+                                .as_deref()
+                                .and_then(|lines| find_active_lyric_line(lines, pos))
+                                .map(|line| LyricSnapshot {
+                                    source: "lrclib".to_string(),
+                                    primary: line.text.clone(),
+                                    secondary: String::new(),
+                                    is_synced: true,
+                                });
+                        }
+                        g.cache.insert(key_owned, fetched);
+                    }
+                });
+        }
+    }
+
+    /// 取得目前應該顯示的即時歌詞（優先瀏覽器擴充推送，其次自動 LRCLIB 同步歌詞）
+    pub fn current_lyric(&self) -> Option<LyricSnapshot> {
+        let g = self.state.lock().ok()?;
+        if let Some(ref b) = g.bridge {
+            if b.active
+                && b.received_at.elapsed() < BRIDGE_PRIORITY_WINDOW
+                && !b.snapshot.primary.trim().is_empty()
+            {
+                return Some(b.snapshot.clone());
+            }
+        }
+        if !g.playing {
+            return None;
+        }
+        g.last_lrc.clone()
+    }
+}
+
+impl Drop for LyricsController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// 解析標準 LRC 時間軸歌詞（支援 `[mm:ss.xx]`、`[mm:ss.xxx]` 與同行多時間戳）
+pub fn parse_lrc(lrc: &str) -> Vec<SyncedLyricLine> {
+    let mut lines = Vec::new();
+    for raw_line in lrc.lines() {
+        let mut rest = raw_line.trim();
+        let mut stamps = Vec::new();
+
+        while rest.starts_with('[') {
+            let Some(close_idx) = rest.find(']') else {
+                break;
+            };
+            let tag = &rest[1..close_idx];
+            if let Some(sec) = parse_lrc_timestamp(tag) {
+                stamps.push(sec);
+                rest = rest[close_idx + 1..].trim_start();
+            } else {
+                // 非時間戳標籤（如 [ar:...], [ti:...]）
+                break;
+            }
+        }
+
+        let text = rest.trim();
+        if text.is_empty() || stamps.is_empty() {
+            continue;
+        }
+        for sec in stamps {
+            lines.push(SyncedLyricLine {
+                seconds: sec,
+                order: lines.len(),
+                text: text.to_string(),
+            });
+        }
+    }
+
+    lines.sort_by(|a, b| {
+        a.seconds
+            .partial_cmp(&b.seconds)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.order.cmp(&b.order))
+    });
+    lines
+}
+
+fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
+    let (min_s, sec_part) = tag.split_once(':')?;
+    let min: u32 = min_s.trim().parse().ok()?;
+    let (sec_s, frac_s) = if let Some((s, f)) = sec_part.split_once('.') {
+        (s, Some(f))
+    } else {
+        (sec_part, None)
+    };
+    let sec: u32 = sec_s.trim().parse().ok()?;
+    let frac = match frac_s {
+        Some(f) if !f.is_empty() => {
+            let val: f64 = f.parse().ok()?;
+            match f.len() {
+                1 => val / 10.0,
+                2 => val / 100.0,
+                _ => val / 10f64.powi(f.len().min(6) as i32),
+            }
+        }
+        _ => 0.0,
+    };
+    Some(min as f64 * 60.0 + sec as f64 + frac)
+}
+
+/// 依播放秒數找出目前對應的當句歌詞
+pub fn find_active_lyric_line<'a>(
+    lines: &'a [SyncedLyricLine],
+    position_secs: f64,
+) -> Option<&'a SyncedLyricLine> {
+    let mut active: Option<&SyncedLyricLine> = None;
+    for line in lines {
+        if line.seconds <= position_secs + 0.15 {
+            active = Some(line);
+        } else {
+            break;
+        }
+    }
+    active
+}
+
+/// 解析瀏覽器擴充功能（`LiveCaptionSync.cs` 相容）推送的 JSON 內容
+pub fn parse_bridge_payload(json_text: &str) -> Option<(LyricSnapshot, bool)> {
+    let v: Value = serde_json::from_str(json_text).ok()?;
+    let map = v.as_object()?;
+    let source = map
+        .get("source")
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("youtube")
+        .to_string();
+    let primary = trim_limit(map.get("primary").and_then(|s| s.as_str()).unwrap_or(""), 260);
+    let secondary = trim_limit(
+        map.get("secondary").and_then(|s| s.as_str()).unwrap_or(""),
+        260,
+    );
+    let active = map.get("active").and_then(|b| b.as_bool()).unwrap_or(true);
+    Some((
+        LyricSnapshot {
+            source,
+            primary,
+            secondary,
+            is_synced: true,
+        },
+        active,
+    ))
+}
+
+fn trim_limit(raw: &str, max_chars: usize) -> String {
+    let t = raw.trim();
+    if t.chars().count() <= max_chars {
+        t.to_string()
+    } else {
+        t.chars().take(max_chars).collect()
+    }
+}
+
+fn is_allowed_host(host: &str) -> bool {
+    let trimmed = host.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed.as_str(),
+        "127.0.0.1:47391" | "localhost:47391" | "[::1]:47391" | "127.0.0.1" | "localhost"
+    )
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.starts_with("chrome-extension://")
+        || trimmed.starts_with("moz-extension://")
+        || trimmed.starts_with("safari-web-extension://")
+        || trimmed.starts_with("extension://")
+}
+
+fn run_bridge_server(running: Arc<AtomicBool>, state: Arc<Mutex<SharedLyricsState>>) {
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", LYRICS_BRIDGE_PORT)) else {
+        return;
+    };
+    let _ = listener.set_nonblocking(true);
+
+    while running.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                handle_bridge_client(&mut stream, &state);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(60));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_bridge_client(stream: &mut TcpStream, state: &Arc<Mutex<SharedLyricsState>>) {
+    let mut buf = [0u8; 16384];
+    let Ok(n) = stream.read(&mut buf) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let raw = String::from_utf8_lossy(&buf[..n]);
+    let (headers_str, body_str) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+
+    let mut host = "";
+    let mut origin = "";
+    for line in headers_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("host") {
+                host = v.trim();
+            } else if k.trim().eq_ignore_ascii_case("origin") {
+                origin = v.trim();
+            }
+        }
+    }
+
+    if !is_allowed_host(host) || !is_allowed_origin(origin) {
+        let _ = write_bridge_response(stream, "403 Forbidden", "");
+        return;
+    }
+
+    if raw.starts_with("OPTIONS ") {
+        let _ = write_bridge_response(stream, "204 No Content", origin);
+        return;
+    }
+
+    if raw.starts_with("POST ") {
+        if let Some((snapshot, active)) = parse_bridge_payload(body_str.trim()) {
+            if let Ok(mut g) = state.lock() {
+                g.bridge = Some(BridgeCaption {
+                    snapshot,
+                    active,
+                    received_at: Instant::now(),
+                });
+            }
+        }
+    }
+    let _ = write_bridge_response(stream, "204 No Content", origin);
+}
+
+fn write_bridge_response(
+    stream: &mut TcpStream,
+    status: &str,
+    origin: &str,
+) -> std::io::Result<()> {
+    let mut resp = format!("HTTP/1.1 {}\r\n", status);
+    if !origin.is_empty() && is_allowed_origin(origin) {
+        resp.push_str(&format!(
+            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
+            origin
+        ));
+    }
+    resp.push_str("Content-Length: 0\r\nConnection: close\r\n\r\n");
+    stream.write_all(resp.as_bytes())
+}
+
+/// 透過 WinHTTP 查詢公開免費 LRCLIB API 取得同步歌詞（無金鑰需求）
+fn fetch_lrclib_synced(title: &str, artist: &str, dur_secs: f64) -> Option<Vec<SyncedLyricLine>> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    let mut path = format!("/api/get?track_name={}", url_encode(title));
+    if !artist.trim().is_empty() {
+        path.push_str(&format!("&artist_name={}", url_encode(artist)));
+    }
+    if dur_secs >= 10.0 {
+        path.push_str(&format!("&duration={}", dur_secs.round() as u32));
+    }
+
+    let ua = to_wide("VeynticDesktop/3.7.0 (Windows Smooth Shell)");
+    let host = to_wide("lrclib.net");
+    let method = to_wide("GET");
+    let w_path = to_wide(&path);
+
+    let json_text = unsafe {
+        let session = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return None;
+        }
+        let _ = WinHttpSetTimeouts(session, 4000, 4000, 5000, 6000);
+
+        let connect = WinHttpConnect(session, PCWSTR(host.as_ptr()), 443, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return None;
+        }
+
+        let req = WinHttpOpenRequest(
+            connect,
+            PCWSTR(method.as_ptr()),
+            PCWSTR(w_path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return None;
+        }
+
+        let ok = WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
+        if !ok {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return None;
+        }
+
+        let mut status: u32 = 0;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut _),
+            &mut status_len,
+            std::ptr::null_mut(),
+        );
+        if status != 200 {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return None;
+        }
+
+        let mut body = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; avail.min(32768) as usize];
+            let mut read: u32 = 0;
+            if WinHttpReadData(req, chunk.as_mut_ptr() as *mut _, chunk.len() as u32, &mut read)
+                .is_err()
+                || read == 0
+            {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read as usize]);
+            if body.len() > 256 * 1024 {
+                break;
+            }
+        }
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(connect);
+        let _ = WinHttpCloseHandle(session);
+        String::from_utf8_lossy(&body).to_string()
+    };
+
+    let v: Value = serde_json::from_str(&json_text).ok()?;
+    let synced = v.get("syncedLyrics")?.as_str()?;
+    let parsed = parse_lrc(synced);
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lrc_and_tracks_playback_position() {
+        let sample = "\
+[ti:Test Song]
+[00:10.50]First line
+[00:15.2]Second line
+[00:22.125][00:45.00]Chorus line
+";
+        let lines = parse_lrc(sample);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(find_active_lyric_line(&lines, 5.0), None);
+        assert_eq!(
+            find_active_lyric_line(&lines, 11.0).map(|l| l.text.as_str()),
+            Some("First line")
+        );
+        assert_eq!(
+            find_active_lyric_line(&lines, 23.0).map(|l| l.text.as_str()),
+            Some("Chorus line")
+        );
+        assert_eq!(
+            find_active_lyric_line(&lines, 46.0).map(|l| l.text.as_str()),
+            Some("Chorus line")
+        );
+    }
+
+    #[test]
+    fn parses_bridge_payload_and_checks_origin() {
+        let (snap, active) =
+            parse_bridge_payload(r#"{"source":"spotify","primary":"Hello","secondary":"你好","active":true}"#)
+                .unwrap();
+        assert_eq!(snap.source, "spotify");
+        assert_eq!(snap.primary, "Hello");
+        assert_eq!(snap.secondary, "你好");
+        assert!(active);
+
+        assert!(is_allowed_origin("chrome-extension://abcdef"));
+        assert!(!is_allowed_origin("https://evil.example"));
+        assert!(is_allowed_host("127.0.0.1:47391"));
+        assert!(!is_allowed_host("evil.example:47391"));
+    }
+}

@@ -66,6 +66,18 @@ pub struct ExtSettings {
     /// 自訂更新清單網址（空字串時採用預設公開 Release 索引）
     #[serde(default)]
     pub update_manifest_url: String,
+    /// 是否以非破壞性 WinEventHook 隱藏 Windows 原生右下角通知橫幅（預設關閉，絕不更動 ToastEnabled 登錄檔）
+    #[serde(default)]
+    pub suppress_windows_toast_banners: bool,
+    /// 是否啟用播放音樂即時同步歌詞顯示（預設開啟）
+    #[serde(default = "default_true")]
+    pub music_lyrics_enabled: bool,
+    /// 是否於 AI 額度島嶼顯示 Antigravity 額度（預設開啟）
+    #[serde(default = "default_true")]
+    pub show_antigravity_quota: bool,
+    /// 是否啟用真正的液態玻璃（Liquid Glass）外觀材質（預設開啟）
+    #[serde(default = "default_true")]
+    pub liquid_glass_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -94,6 +106,10 @@ impl Default for ExtSettings {
             translate_overlay_pos: None,
             auto_check_updates: true,
             update_manifest_url: String::new(),
+            suppress_windows_toast_banners: false,
+            music_lyrics_enabled: true,
+            show_antigravity_quota: true,
+            liquid_glass_enabled: true,
         }
     }
 }
@@ -358,6 +374,10 @@ mod tests {
         // 不存在時回傳乾淨預設值（無個人稱呼、無寫死路徑）
         let def = load_settings_from(&path);
         assert!(def.pill_lock_height_on_notify);
+        assert!(!def.suppress_windows_toast_banners);
+        assert!(def.music_lyrics_enabled);
+        assert!(def.show_antigravity_quota);
+        assert!(def.liquid_glass_enabled);
         assert_eq!(def.non_overlay_mode, NonOverlayMode::AutoHideSlideOut);
         assert!(def.transfer_device_name.is_empty());
         assert_eq!(def.translate_model, "models/gemini-4-live-translate");

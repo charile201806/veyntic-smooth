@@ -622,12 +622,12 @@ mod tests {
 
     #[test]
     fn semver_comparison_works() {
-        assert_eq!(CURRENT_VERSION, "3.6.0");
-        assert!(is_newer_version("3.6.1", "3.6.0"));
-        assert!(is_newer_version("v3.7.0", "3.6.0"));
-        assert!(!is_newer_version("3.6.0", "3.6.0"));
-        assert!(!is_newer_version("3.5.9", "3.6.0"));
-        assert!(!is_newer_version("2.2.2", "3.6.0"));
+        assert_eq!(CURRENT_VERSION, env!("CARGO_PKG_VERSION"));
+        assert!(is_newer_version("3.7.1", "3.7.0"));
+        assert!(is_newer_version("v3.8.0", "3.7.0"));
+        assert!(!is_newer_version("3.7.0", "3.7.0"));
+        assert!(!is_newer_version("3.6.9", "3.7.0"));
+        assert!(!is_newer_version("2.2.2", "3.7.0"));
     }
 
     #[test]
@@ -639,7 +639,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("veyntic-upd-{nanos}"));
         fs::create_dir_all(&dir).unwrap();
 
-        let pkg_path = dir.join("Veyntic-win-v3.7.0-rust-x64.zip");
+        let pkg_path = dir.join("Veyntic-win-v3.99.0-rust-x64.zip");
         fs::write(&pkg_path, b"fake-update-payload-bytes").unwrap();
         let actual_sha = sha256_file(&pkg_path).unwrap();
 
@@ -652,8 +652,8 @@ mod tests {
                 "channels": {{
                     "v3_rust": {{
                         "arch": "rust-native-x64",
-                        "version": "3.7.0",
-                        "download_url": "Veyntic-win-v3.7.0-rust-x64.zip",
+                        "version": "3.99.0",
+                        "download_url": "Veyntic-win-v3.99.0-rust-x64.zip",
                         "sha256": "{actual_sha}"
                     }}
                 }}

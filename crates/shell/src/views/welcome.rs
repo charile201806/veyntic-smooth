@@ -85,11 +85,22 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, sub: &str) {
     ui.text(sub, a.cut_top(24.0), 13.5, 400, ui.c.dim);
     a.cut_top(18.0);
 }
-/// The mark of the app: four drops around a point.
+/// Veyntic 幾何標誌：雙層稜鏡 V 翼與中央微光核心，象徵清透懸浮與流暢整合。
 pub fn mark(ui: &Ui, r: Rect) {
     let c = ui.c;
-    let (s, gap) = (r.w * 0.46, r.w * 0.08);
-    for (i, col) in [c.accent, c.accent.mix(c.text, 0.55), c.accent.mix(c.text, 0.55), c.accent].into_iter().enumerate() {
-        ui.p.fill(rect(r.x + (i % 2) as f32 * (s + gap), r.y + (i / 2) as f32 * (s + gap), s, s), s * 0.38, col);
-    }
+    let pad = r.w * 0.06;
+    let outer = rect(r.x + pad, r.y + pad, r.w - pad * 2.0, r.h - pad * 2.0);
+    // 外層圓角玻璃底座
+    ui.p.fill(outer, outer.w * 0.30, c.accent.alpha(0.22));
+    ui.p.stroke(outer, outer.w * 0.30, (r.w * 0.055).max(1.0), c.accent.alpha(0.75));
+
+    // 左翼與右翼（對稱斜向幾何柱體，呈現「V」稜鏡）
+    let cx = r.cx();
+    let cy = r.cy();
+    let unit = r.w * 0.16;
+    ui.p.fill(rect(cx - unit * 1.65, cy - unit * 1.25, unit * 1.05, unit * 2.15), unit * 0.42, c.accent);
+    ui.p.fill(rect(cx + unit * 0.60, cy - unit * 1.25, unit * 1.05, unit * 2.15), unit * 0.42, c.accent.mix(c.text, 0.35));
+
+    // 中央光核交匯點
+    ui.p.circle(cx, cy + unit * 0.85, unit * 0.62, c.accent.mix(smooth_core::color::Color::WHITE, 0.55));
 }

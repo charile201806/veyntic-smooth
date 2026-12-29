@@ -768,7 +768,7 @@ impl App {
                 }
             }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
-            Field::GeminiApiKey | Field::GeminiModel | Field::NonOverlayExe | Field::PowerProtectExe | Field::TransferAlias => self.submit_ext_field(f),
+            Field::GeminiApiKey | Field::GeminiModel | Field::NonOverlayExe | Field::PowerProtectExe | Field::TransferAlias | Field::TransferText => self.submit_ext_field(f),
         }
     }
     /// Fields that hold a setting take effect when they are left.

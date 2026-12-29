@@ -342,9 +342,12 @@ fn look(l: &mut List) {
     l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
     l.pick(
         tr("Background"),
-        tr("Live blurs what is behind; wallpaper costs less"),
-        picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
+        "「液態玻璃」呈現清透即時模糊、色彩增強與雙角度菲涅耳高光邊框",
+        picks!(cfg.look.glass, look.glass; "液態玻璃" => Glass::Liquid, tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
     );
+    if cfg.look.glass == Glass::Liquid && !st.look.transparency {
+        l.note("系統目前關閉 Windows 透明效果，已自動切換為桌布折射液態玻璃；開啟 Windows 透明效果可享即時視窗折射。");
+    }
     if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0) {
         let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
         l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
@@ -586,6 +589,12 @@ fn home(l: &mut List) {
     l.toggle(tr("Calendar"), "", cfg.home.calendar, |c| c.home.calendar ^= true);
     l.section(tr("Music"));
     l.toggle(tr("Show new songs in the pill"), tr("For a moment, also while it shows something else"), cfg.home.new_songs, |c| c.home.new_songs ^= true);
+    l.switch(
+        "播放音樂即時同步歌詞",
+        "優先接收瀏覽器推送，否則自動查詢免費 LRCLIB（顯示於媒體膠囊副標與媒體卡）",
+        st.ext.music_lyrics_enabled,
+        Act::Ext(ExtAct::ToggleMusicLyrics),
+    );
     l.section(tr("Focus"));
     l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
 }
@@ -649,6 +658,12 @@ fn alerts(l: &mut List) {
         "收到通知時與相鄰工作列島嶼維持等高，僅水平單行拉長顯示摘要",
         cfg.alerts.pill_lock_height_on_notify,
         Act::Ext(ExtAct::TogglePillLockHeight),
+    );
+    l.switch(
+        "隱藏 Windows 原生右下角通知橫幅",
+        "不修改登錄檔、不影響通知接收，僅非破壞性隱藏右下角原生彈窗並保留底部膠囊通知",
+        st.ext.suppress_windows_toast_banners,
+        Act::Ext(ExtAct::ToggleSuppressNativeToast),
     );
     l.pick(tr("For how long"), "", picks!(cfg.alerts.seconds, alerts.seconds; tr("4 s") => 4, tr("6 s") => 6, tr("10 s") => 10, tr("20 s") => 20));
     l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, |c| c.alerts.codes ^= true);
@@ -727,6 +742,22 @@ fn ai(l: &mut List) {
     ways.retain(|w| w.1 != Claude::App || st.found.claude);
     l.choose("Claude", sub, &ways.into_iter().map(|(n, c)| (n.to_string(), now == c, Act::Claude(c))).collect::<Vec<_>>());
     l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| c.ai.codex ^= true);
+    let agy_sub = match &st.ext.antigravity_cli_version {
+        Some(v) => format!("已偵測到 agy {v} · 本機手動校準用量（絕不探測未公開連接埠）"),
+        None => "本機手動校準 5 小時額度與倒數（支援合併至上方 AI 額度島嶼）".to_string(),
+    };
+    l.switch("Antigravity", &agy_sub, st.ext.show_antigravity_quota, Act::Ext(ExtAct::ToggleAntigravityQuota));
+    if st.ext.show_antigravity_quota {
+        l.choose(
+            "Antigravity 快速校準用量",
+            "點選快速更新已用比例（儲存於 %LOCALAPPDATA%\\VeynticSmooth\\antigravity-quota.json）",
+            &[0u32, 25, 50, 75, 90]
+                .into_iter()
+                .map(|pct| (format!("{pct}%"), st.ext.antigravity_used_pct == pct, Act::Ext(ExtAct::CalibrateAntigravity(pct))))
+                .collect::<Vec<_>>(),
+        );
+        l.button("Antigravity 配額資料檔", "進階使用者可直接編輯各視窗與重設時間", "開啟資料夾", Act::Ext(ExtAct::OpenAntigravityQuotaFile));
+    }
     for (i, s) in cfg.ai.sources.iter().enumerate() {
         let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
         let sub = match st.found.own.get(i) {
@@ -945,7 +976,7 @@ fn about(l: &mut List) {
         (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
     }
     l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
-    l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
+    l.note("Veyntic 為自由開源軟體（GNU GPLv3），基於開源專案 fursonek/smooth 深度擴充整合。完整修改後原始碼公開於 https://github.com/charile201806/veyntic-smooth。本專案與 Microsoft 無關。");
     l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
 }
 

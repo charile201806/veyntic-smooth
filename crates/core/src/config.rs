@@ -78,7 +78,7 @@ choice!(
     /// The date on the bar: `Thu 14`, the short one of Windows, or that one with the day of the week in front.
     DateShows { Day, Windows, Full, Off }
 );
-choice!(Glass { Live, Wallpaper, Solid });
+choice!(Glass { Liquid, Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
@@ -671,7 +671,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             theme: Theme::Auto,
-            glass: Glass::Live,
+            glass: Glass::Liquid,
             tint: 0.62,
             accent: String::new(),
             font: String::new(),

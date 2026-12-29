@@ -140,6 +140,8 @@ pub struct Palette {
     /// The opaque fallback when Windows' transparency effects are off.
     pub solid: Color,
     pub rim: Color,
+    /// 是否啟用「液態玻璃（Liquid Glass）」清透折射與雙角度菲涅耳高光邊框。
+    pub liquid: bool,
     pub good: Color,
     pub warn: Color,
     pub bad: Color,
@@ -147,59 +149,106 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(dark: bool, accent: Color, strength: f32) -> Self {
+        Self::build(dark, accent, strength, false)
+    }
+
+    /// 建立調色盤，可選擇啟用「液態玻璃（Liquid Glass）」通透材質。
+    /// 啟用後大幅降低遮蔽型乳白/深灰底色不透明度（淺色 ~0.26–0.34、深色 ~0.28–0.38），
+    /// 讓桌面背景色彩真實清透折出，搭配菲涅耳雙角度高光邊框呈現晶透立體感。
+    pub fn new_with_liquid(dark: bool, accent: Color, strength: f32, liquid: bool) -> Self {
+        Self::build(dark, accent, strength, liquid)
+    }
+
+    fn build(dark: bool, accent: Color, strength: f32, liquid: bool) -> Self {
         let (h, _, _) = accent.hsl();
         let strength = strength.clamp(0.3, 0.95);
         let on_accent = if accent.contrast(rgb(0x101014)) >= accent.contrast(Color::WHITE) { rgb(0x101014) } else { Color::WHITE };
         if dark {
             let base = Color::from_hsl(h, 0.16, 0.075);
             let deep = Color::from_hsl(h, 0.20, 0.055);
+            let (t_top, t_bot, card_a, rim_a) = if liquid {
+                let s = 0.20 + (strength - 0.3) / 0.65 * 0.08; // 0.20 – 0.28 清透深色液態玻璃
+                (s, (s + 0.05).min(0.36), 0.085, 0.78)
+            } else {
+                (strength, (strength + 0.08).min(0.97), 0.065, 0.16)
+            };
             Self {
                 dark,
                 text: rgb(0xf6f6f8),
-                dim: Color::WHITE.alpha(0.66),
-                faint: Color::WHITE.alpha(0.48),
-                card: Color::WHITE.alpha(0.065),
-                track: Color::WHITE.alpha(0.12),
-                well: Color::WHITE.alpha(0.065),
-                raised: Color::WHITE.alpha(0.17),
-                glow: Color::WHITE.alpha(0.065),
-                line: Color::WHITE.alpha(0.09),
+                dim: Color::WHITE.alpha(0.72),
+                faint: Color::WHITE.alpha(if liquid { 0.54 } else { 0.48 }),
+                card: Color::WHITE.alpha(card_a),
+                track: Color::WHITE.alpha(if liquid { 0.16 } else { 0.12 }),
+                well: Color::WHITE.alpha(if liquid { 0.09 } else { 0.065 }),
+                raised: Color::WHITE.alpha(if liquid { 0.24 } else { 0.17 }),
+                glow: Color::WHITE.alpha(if liquid { 0.10 } else { 0.065 }),
+                line: Color::WHITE.alpha(if liquid { 0.14 } else { 0.09 }),
                 accent,
                 on_accent,
-                tint: (base.alpha(strength), deep.alpha((strength + 0.08).min(0.97))),
+                tint: (base.alpha(t_top), deep.alpha(t_bot)),
                 solid: Color::from_hsl(h, 0.10, 0.09),
-                rim: Color::WHITE.alpha(0.16),
+                rim: Color::WHITE.alpha(rim_a),
+                liquid,
                 good: rgb(0x4ade80),
                 warn: rgb(0xfbbf24),
                 bad: rgb(0xf87171),
             }
         } else {
-            // White glass needs more body than black, or a dark wallpaper makes it look dirty.
-            let strength = 1.0 - (1.0 - strength) * 0.62;
-            let base = Color::from_hsl(h, 0.30, 0.97);
             let mut accent = accent;
             while accent.contrast(Color::WHITE) < 4.5 {
                 accent = accent.mix(Color::BLACK, 0.06);
             }
-            Self {
-                dark,
-                text: rgb(0x16161a),
-                dim: Color::BLACK.alpha(0.68),
-                faint: Color::BLACK.alpha(0.56),
-                card: Color::WHITE.alpha(0.46),
-                track: Color::BLACK.alpha(0.08),
-                well: Color::BLACK.alpha(0.055),
-                raised: Color::WHITE.alpha(0.88),
-                glow: Color::BLACK.alpha(0.045),
-                line: Color::BLACK.alpha(0.08),
-                accent,
-                on_accent: Color::WHITE,
-                tint: (base.alpha(strength), base.mix(Color::from_hsl(h, 0.35, 0.9), 0.6).alpha((strength + 0.06).min(0.97))),
-                solid: Color::from_hsl(h, 0.16, 0.95),
-                rim: Color::WHITE.alpha(0.7),
-                good: rgb(0x16a34a),
-                warn: rgb(0xb45309),
-                bad: rgb(0xdc2626),
+            if liquid {
+                // 液態玻璃（淺色）：降至 0.14–0.22，避免與 DWM Acrylic 疊加成實心霧白，真實折出背景色彩
+                let s = 0.14 + (strength - 0.3) / 0.65 * 0.08; // 0.14 – 0.22
+                let base = Color::from_hsl(h, 0.20, 0.99);
+                let cool = Color::from_hsl((h + 28.0).rem_euclid(360.0), 0.36, 0.93);
+                Self {
+                    dark,
+                    text: rgb(0x111216),
+                    dim: Color::BLACK.alpha(0.76),
+                    faint: Color::BLACK.alpha(0.60),
+                    card: Color::WHITE.alpha(0.22),
+                    track: Color::BLACK.alpha(0.08),
+                    well: Color::BLACK.alpha(0.05),
+                    raised: Color::WHITE.alpha(0.68),
+                    glow: Color::WHITE.alpha(0.32),
+                    line: Color::BLACK.alpha(0.09),
+                    accent,
+                    on_accent: Color::WHITE,
+                    tint: (base.alpha(s), cool.alpha((s + 0.05).min(0.30))),
+                    solid: Color::from_hsl(h, 0.16, 0.95),
+                    rim: Color::WHITE.alpha(0.95),
+                    liquid: true,
+                    good: rgb(0x16a34a),
+                    warn: rgb(0xb45309),
+                    bad: rgb(0xdc2626),
+                }
+            } else {
+                // White glass needs more body than black, or a dark wallpaper makes it look dirty.
+                let strength = 1.0 - (1.0 - strength) * 0.62;
+                let base = Color::from_hsl(h, 0.30, 0.97);
+                Self {
+                    dark,
+                    text: rgb(0x16161a),
+                    dim: Color::BLACK.alpha(0.68),
+                    faint: Color::BLACK.alpha(0.56),
+                    card: Color::WHITE.alpha(0.46),
+                    track: Color::BLACK.alpha(0.08),
+                    well: Color::BLACK.alpha(0.055),
+                    raised: Color::WHITE.alpha(0.88),
+                    glow: Color::BLACK.alpha(0.045),
+                    line: Color::BLACK.alpha(0.08),
+                    accent,
+                    on_accent: Color::WHITE,
+                    tint: (base.alpha(strength), base.mix(Color::from_hsl(h, 0.35, 0.9), 0.6).alpha((strength + 0.06).min(0.97))),
+                    solid: Color::from_hsl(h, 0.16, 0.95),
+                    rim: Color::WHITE.alpha(0.7),
+                    liquid: false,
+                    good: rgb(0x16a34a),
+                    warn: rgb(0xb45309),
+                    bad: rgb(0xdc2626),
+                }
             }
         }
     }

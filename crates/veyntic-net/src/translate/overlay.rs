@@ -24,9 +24,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
     GetWindowLongPtrW, GetWindowRect, KillTimer, PeekMessageW, PostMessageW, RegisterClassW,
-    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HTCAPTION, HWND_TOPMOST, MSG,
-    PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HTCAPTION,
+    HWND_TOPMOST, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_NCLBUTTONDOWN,
     WM_TIMER, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -34,8 +35,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const OVERLAY_WIDTH: i32 = 760;
 const OVERLAY_HEIGHT: i32 = 96;
-const FADE_IDLE_SECS: f32 = 6.0;
-const FADE_DURATION_SECS: f32 = 1.2;
+/// 剛開啟字幕時至少強制顯示 12 秒，避免「開了沒有視窗」
+const INITIAL_VISIBLE_SECS: f32 = 12.0;
+/// 收到過語音翻譯後，靜音超過 10 秒才柔和淡出
+const FADE_IDLE_SECS: f32 = 10.0;
+const FADE_DURATION_SECS: f32 = 1.5;
 const TIMER_FADE_ID: usize = 1;
 const WM_APP_REFRESH: u32 = WM_USER + 41;
 const WM_APP_CLOSE: u32 = WM_USER + 42;
@@ -45,6 +49,10 @@ const WM_APP_RESET_POS: u32 = WM_USER + 44;
 struct OverlayShared {
     source_text: String,
     translated_text: String,
+    status_text: String,
+    is_error: bool,
+    has_received_voice: bool,
+    opened_at: Instant,
     last_voice: Instant,
     edit_mode: bool,
     position: (i32, i32),
@@ -60,17 +68,25 @@ pub struct SubtitleOverlay {
 }
 
 impl SubtitleOverlay {
-    /// 啟動原生雙語懸浮字幕視窗（`initial_pos` 為 `None` 時自動置於主螢幕底部中央）
+    /// 啟動原生雙語懸浮字幕視窗（`initial_pos` 為 `None` 時自動置於主螢幕工作列正上方）
     pub fn start(
         initial_pos: Option<(i32, i32)>,
         on_position_changed: Option<Arc<dyn Fn(i32, i32) + Send + Sync>>,
     ) -> Self {
-        let default_pos = default_overlay_position();
-        let pos = initial_pos.unwrap_or(default_pos);
+        let (wl, wt, wr, wb) = query_work_area();
+        let default_pos = compute_default_overlay_pos(wl, wt, wr, wb);
+        let pos = initial_pos
+            .map(|(x, y)| clamp_pos_to_workarea(x, y, wl, wt, wr, wb))
+            .unwrap_or(default_pos);
+        let now = Instant::now();
         let shared = Arc::new(Mutex::new(OverlayShared {
             source_text: String::new(),
             translated_text: String::new(),
-            last_voice: Instant::now() - Duration::from_secs(10),
+            status_text: "正在連線 Gemini Live…".to_string(),
+            is_error: false,
+            has_received_voice: false,
+            opened_at: now,
+            last_voice: now,
             edit_mode: false,
             position: pos,
             on_position_changed,
@@ -94,12 +110,40 @@ impl SubtitleOverlay {
         }
     }
 
-    /// 更新雙語字幕內容並立即淡入重繪
+    /// 更新雙語字幕內容並立即恢復顯示（alpha = 1.0）
     pub fn update_text(&self, source: &str, translated: &str) {
         let hwnd_raw = if let Ok(mut g) = self.shared.lock() {
             g.source_text = source.to_string();
             g.translated_text = translated.to_string();
+            g.is_error = false;
+            if !source.trim().is_empty() || !translated.trim().is_empty() {
+                g.has_received_voice = true;
+            }
             g.last_voice = Instant::now();
+            g.hwnd_raw
+        } else {
+            return;
+        };
+        post_msg(hwnd_raw, WM_APP_REFRESH, 0);
+    }
+
+    /// 更新連線狀態文字（於尚未收到語音前直接顯示在字幕條上，絕不無聲隱形）
+    pub fn update_status(&self, status: &str) {
+        let hwnd_raw = if let Ok(mut g) = self.shared.lock() {
+            g.status_text = status.to_string();
+            g.is_error = false;
+            g.hwnd_raw
+        } else {
+            return;
+        };
+        post_msg(hwnd_raw, WM_APP_REFRESH, 0);
+    }
+
+    /// 顯示錯誤訊息（強制 alpha = 1.0 不淡出，讓使用者立即看懂原因）
+    pub fn update_error(&self, error: &str) {
+        let hwnd_raw = if let Ok(mut g) = self.shared.lock() {
+            g.status_text = error.to_string();
+            g.is_error = true;
             g.hwnd_raw
         } else {
             return;
@@ -162,11 +206,87 @@ impl Drop for SubtitleOverlay {
     }
 }
 
-fn default_overlay_position() -> (i32, i32) {
+fn query_work_area() -> (i32, i32, i32, i32) {
     unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(1280);
-        let sh = GetSystemMetrics(SM_CYSCREEN).max(720);
-        ((sw - OVERLAY_WIDTH) / 2, sh - OVERLAY_HEIGHT - 84)
+        let mut rect = RECT::default();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rect as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+            && rect.right > rect.left
+            && rect.bottom > rect.top
+        {
+            (rect.left, rect.top, rect.right, rect.bottom)
+        } else {
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(1280);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(720);
+            (0, 0, sw, sh - 48)
+        }
+    }
+}
+
+/// 計算懸浮字幕預設位置：置於工作區底部中央、工作列正上方
+pub fn compute_default_overlay_pos(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+) -> (i32, i32) {
+    let work_w = (work_right - work_left).max(OVERLAY_WIDTH);
+    let x = work_left + (work_w - OVERLAY_WIDTH) / 2;
+    let y = work_bottom - OVERLAY_HEIGHT - 24;
+    clamp_pos_to_workarea(x, y, work_left, work_top, work_right, work_bottom)
+}
+
+/// 將儲存或拖曳的視窗座標夾緊於工作區可見範圍內（防多螢幕拔除後視窗跑出畫面外）
+pub fn clamp_pos_to_workarea(
+    x: i32,
+    y: i32,
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+) -> (i32, i32) {
+    let max_x = (work_right - OVERLAY_WIDTH).max(work_left);
+    let max_y = (work_bottom - OVERLAY_HEIGHT).max(work_top);
+    (x.clamp(work_left, max_x), y.clamp(work_top, max_y))
+}
+
+fn default_overlay_position() -> (i32, i32) {
+    let (wl, wt, wr, wb) = query_work_area();
+    compute_default_overlay_pos(wl, wt, wr, wb)
+}
+
+/// 計算懸浮字幕視窗目前不透明度（0.0..=1.0）：
+/// - 調整位置模式、錯誤狀態、剛開啟 12 秒內、或連線狀態尚未收到語音時：強制 `1.0`
+/// - 收到過語音翻譯後：靜音 10 秒內 `1.0`，之後 1.5 秒柔和淡出至 `0.0`
+pub fn compute_overlay_alpha(
+    edit_mode: bool,
+    is_error: bool,
+    has_received_voice: bool,
+    status_visible: bool,
+    opened_elapsed_secs: f32,
+    voice_elapsed_secs: f32,
+) -> f32 {
+    if edit_mode || is_error {
+        return 1.0;
+    }
+    if !has_received_voice {
+        return if status_visible || opened_elapsed_secs <= INITIAL_VISIBLE_SECS {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    if voice_elapsed_secs <= FADE_IDLE_SECS {
+        1.0
+    } else if voice_elapsed_secs >= FADE_IDLE_SECS + FADE_DURATION_SECS {
+        0.0
+    } else {
+        (1.0 - (voice_elapsed_secs - FADE_IDLE_SECS) / FADE_DURATION_SECS).clamp(0.0, 1.0)
     }
 }
 
@@ -354,26 +474,28 @@ unsafe fn render_overlay_surface(hwnd: HWND, shared: &Arc<Mutex<OverlayShared>>)
 }
 
 unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) {
-    let (source, translated, edit_mode, alpha_f) = {
+    let (source, translated, status_text, is_error, edit_mode, alpha_f) = {
         let Ok(g) = shared.lock() else {
             return;
         };
-        let elapsed = g.last_voice.elapsed().as_secs_f32();
-        let has_content = !g.source_text.trim().is_empty() || !g.translated_text.trim().is_empty();
-        let alpha = if g.edit_mode {
-            1.0f32
-        } else if !has_content || elapsed >= FADE_IDLE_SECS + FADE_DURATION_SECS {
-            0.0f32
-        } else if elapsed <= FADE_IDLE_SECS {
-            1.0f32
-        } else {
-            1.0 - (elapsed - FADE_IDLE_SECS) / FADE_DURATION_SECS
-        };
+        let opened_elapsed = g.opened_at.elapsed().as_secs_f32();
+        let voice_elapsed = g.last_voice.elapsed().as_secs_f32();
+        let status_visible = !g.status_text.trim().is_empty();
+        let alpha = compute_overlay_alpha(
+            g.edit_mode,
+            g.is_error,
+            g.has_received_voice,
+            status_visible,
+            opened_elapsed,
+            voice_elapsed,
+        );
         (
             g.source_text.clone(),
             g.translated_text.clone(),
+            g.status_text.clone(),
+            g.is_error,
             g.edit_mode,
-            alpha.clamp(0.0, 1.0),
+            alpha,
         )
     };
 
@@ -411,17 +533,29 @@ unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) 
     pixels.fill(0);
 
     if alpha_f > 0.01 {
-        draw_rounded_glass_box(pixels, OVERLAY_WIDTH, OVERLAY_HEIGHT, 18, edit_mode);
+        draw_rounded_glass_box(pixels, OVERLAY_WIDTH, OVERLAY_HEIGHT, 18, edit_mode, is_error);
 
-        let src_line = if edit_mode && source.trim().is_empty() {
-            "調整位置模式：拖曳此字幕條至理想位置"
+        let (src_line, trans_line, trans_color) = if is_error {
+            (
+                "Gemini Live 即時字幕",
+                status_text.trim(),
+                0x008080FFu32, // BGR 柔和警示紅
+            )
+        } else if edit_mode && source.trim().is_empty() && translated.trim().is_empty() {
+            (
+                "調整位置模式：拖曳此字幕條至理想位置",
+                "完成後請於主面板關閉「調整位置」即可恢復滑鼠穿透",
+                0x00FFFFFFu32,
+            )
+        } else if source.trim().is_empty() && translated.trim().is_empty() {
+            let main_msg = if status_text.trim().is_empty() {
+                "正在準備即時翻譯…"
+            } else {
+                status_text.trim()
+            };
+            ("Gemini Live 即時雙語字幕", main_msg, 0x00FFFFFFu32)
         } else {
-            source.trim()
-        };
-        let trans_line = if edit_mode && translated.trim().is_empty() {
-            "完成後請於主面板關閉「調整位置」即可恢復滑鼠穿透"
-        } else {
-            translated.trim()
+            (source.trim(), translated.trim(), 0x00FFFFFFu32)
         };
 
         let _ = SetBkMode(mem_dc, TRANSPARENT);
@@ -441,9 +575,9 @@ unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) 
         draw_text_line(
             mem_dc,
             trans_line,
-            24,
+            23,
             FW_SEMIBOLD.0 as i32,
-            0x00FFFFFF, // 清晰純白譯文
+            trans_color,
             RECT {
                 left: 24,
                 top: 44,
@@ -485,20 +619,30 @@ unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) 
     let _ = DeleteDC(mem_dc);
 }
 
-fn draw_rounded_glass_box(pixels: &mut [u32], w: i32, h: i32, radius: i32, edit_mode: bool) {
+fn draw_rounded_glass_box(
+    pixels: &mut [u32],
+    w: i32,
+    h: i32,
+    radius: i32,
+    edit_mode: bool,
+    is_error: bool,
+) {
     let r = radius as f32;
-    let bg_a = 212u32;
+    let bg_a = 220u32;
     let bg_r = (14 * bg_a) / 255;
     let bg_g = (18 * bg_a) / 255;
     let bg_b = (28 * bg_a) / 255;
     let bg_px = (bg_a << 24) | (bg_r << 16) | (bg_g << 8) | bg_b;
 
-    let border_px = if edit_mode {
+    let border_px = if is_error {
+        let a = 240u32;
+        (a << 24) | (((248 * a) / 255) << 16) | (((113 * a) / 255) << 8) | ((113 * a) / 255)
+    } else if edit_mode {
         // 調整位置模式顯示亮藍外框
         let a = 240u32;
         (a << 24) | (((56 * a) / 255) << 16) | (((189 * a) / 255) << 8) | ((248 * a) / 255)
     } else {
-        let a = 90u32;
+        let a = 115u32;
         (a << 24) | (((255 * a) / 255) << 16) | (((255 * a) / 255) << 8) | ((255 * a) / 255)
     };
 
@@ -567,5 +711,42 @@ fn fix_text_alpha(pixels: &mut [u32]) {
         if a == 0 && (*px & 0x00FF_FFFF) != 0 {
             *px |= 0xFF00_0000;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_overlay_is_visible_and_fades_only_after_voice_idle() {
+        // 剛開啟且尚未收到語音時：強制 alpha = 1.0
+        assert_eq!(compute_overlay_alpha(false, false, false, true, 0.0, 0.0), 1.0);
+        assert_eq!(compute_overlay_alpha(false, false, false, true, 30.0, 30.0), 1.0);
+        // 錯誤狀態與調整位置模式永遠為 1.0
+        assert_eq!(compute_overlay_alpha(false, true, true, false, 60.0, 60.0), 1.0);
+        assert_eq!(compute_overlay_alpha(true, false, true, false, 60.0, 60.0), 1.0);
+        // 收到語音後 10 秒內維持 1.0，超過 11.5 秒淡出至 0.0
+        assert_eq!(compute_overlay_alpha(false, false, true, false, 20.0, 5.0), 1.0);
+        let mid = compute_overlay_alpha(false, false, true, false, 20.0, 10.75);
+        assert!(mid > 0.3 && mid < 0.7);
+        assert_eq!(compute_overlay_alpha(false, false, true, false, 20.0, 12.0), 0.0);
+    }
+
+    #[test]
+    fn overlay_position_stays_inside_workarea_and_box_pixels_are_opaque() {
+        let (dx, dy) = compute_default_overlay_pos(0, 0, 1920, 1032);
+        assert_eq!(dx, (1920 - OVERLAY_WIDTH) / 2);
+        assert!(dy >= 0 && dy + OVERLAY_HEIGHT <= 1032);
+
+        // 模擬外接螢幕拔除後的超界座標夾緊
+        let (cx, cy) = clamp_pos_to_workarea(5000, -200, 0, 0, 1920, 1032);
+        assert_eq!(cx, 1920 - OVERLAY_WIDTH);
+        assert_eq!(cy, 0);
+
+        let mut pixels = vec![0u32; (OVERLAY_WIDTH * OVERLAY_HEIGHT) as usize];
+        draw_rounded_glass_box(&mut pixels, OVERLAY_WIDTH, OVERLAY_HEIGHT, 18, false, false);
+        let center = pixels[((OVERLAY_HEIGHT / 2) * OVERLAY_WIDTH + OVERLAY_WIDTH / 2) as usize];
+        assert!(((center >> 24) & 0xFF) > 0);
     }
 }

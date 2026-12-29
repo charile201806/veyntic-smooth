@@ -245,8 +245,11 @@ fn media(ui: &mut Ui, r: Rect) {
         ui.icon_button(rect(b.x, b.y, 28.0, 28.0), g::CAST, tr("Another player"), Act::Media(smooth_platform::media::Cmd::Other));
     }
     let artist = if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist };
+    let lyric = st.ext.music_lyrics_enabled.then_some(st.ext.current_lyric_line.as_str()).filter(|s| !s.trim().is_empty());
+    let sub_text = lyric.unwrap_or(artist);
+    let sub_color = if lyric.is_some() { c.accent.mix(c.text, 0.30) } else { c.dim };
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
-    ui.text(artist, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
+    ui.text(sub_text, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, if lyric.is_some() { 500 } else { 400 }, sub_color);
     if let Some(act) = open {
         let tw = ui.p.measure(&t.title, 14.5, 600).max(ui.p.measure(artist, 12.5, 400));
         let hit = rect(top.x - 4.0, top.y, (tw + 8.0).min(top.w + 4.0), top.h);

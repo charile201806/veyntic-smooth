@@ -738,19 +738,22 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
                 }
             });
             f.gap(10.0);
-            let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(&t.artist, 11.5, 400, None).0).ceil() + 2.0;
-            let shown = w.clamp(60.0, 210.0);
+            let lyric = st.ext.music_lyrics_enabled.then_some(st.ext.current_lyric_line.as_str()).filter(|s| !s.trim().is_empty());
+            let sub_line = lyric.unwrap_or(t.artist.as_str());
+            let w = f.sh.measure(&t.title, 13.0, 600, None).0.max(f.sh.measure(sub_line, 11.5, 400, None).0).ceil() + 2.0;
+            let shown = w.clamp(60.0, if lyric.is_some() { 260.0 } else { 210.0 });
             f.add(shown, |ui, r| {
                 let full = ui.p.measure(&t.title, 13.0, 600);
-                let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
+                let (title, sub_rect) = if sub_line.is_empty() { (r, None) } else { (rect(r.x, 6.0, r.w, 18.0), Some(rect(r.x, 23.0, r.w, 16.0))) };
                 let style = Ui::style(13.0, 600, c.text, Align::Left);
                 if full > r.w && st.cfg.look.marquee && st.look.animations {
                     ui.out.marquee = Some((title, t.title.clone(), style));
                 } else {
                     ui.p.text(&t.title, title, style);
                 }
-                if let Some(a) = artist {
-                    ui.text(&t.artist, a, 11.5, 400, c.dim);
+                if let Some(a) = sub_rect {
+                    let sub_col = if lyric.is_some() { c.accent.mix(c.text, 0.35) } else { c.dim };
+                    ui.text(sub_line, a, 11.5, if lyric.is_some() { 500 } else { 400 }, sub_col);
                 }
             });
             f.gap(14.0);

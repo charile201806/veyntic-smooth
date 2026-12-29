@@ -162,6 +162,8 @@ pub enum Field {
     PowerProtectExe,
     /// 跨裝置快傳區網顯示名稱。
     TransferAlias,
+    /// 跨裝置快傳原地輸入欲傳送的文字或網址。
+    TransferText,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -265,6 +267,16 @@ pub enum ExtAct {
     SetNonOverlayMode(NonOverlayModeUi),
     RefreshOpenWindows,
     TogglePillLockHeight,
+    // v3.7.0 新增動作
+    ToggleTransferTextBox,
+    ShareTransferFile,
+    ShareTransferPhoto,
+    ShareClipboardContent,
+    ToggleSuppressNativeToast,
+    ToggleMusicLyrics,
+    ToggleAntigravityQuota,
+    CalibrateAntigravity(u32),
+    OpenAntigravityQuotaFile,
 }
 
 /// Veyntic 擴充功能的介面狀態快照。
@@ -279,6 +291,7 @@ pub struct ExtState {
     pub transfer_qr_open: bool,
     pub transfer_peers: Vec<TransferPeerUi>,
     pub transfer_peers_open: bool,
+    pub transfer_text_open: bool,
     pub transfer_receive_dir: String,
     pub transfer_alias: String,
     pub transfer_status: String,
@@ -312,6 +325,13 @@ pub struct ExtState {
     pub update_status: String,
     pub update_download_url: Option<String>,
     pub update_sha256: Option<String>,
+    // v3.7.0 新增狀態
+    pub suppress_windows_toast_banners: bool,
+    pub music_lyrics_enabled: bool,
+    pub current_lyric_line: String,
+    pub show_antigravity_quota: bool,
+    pub antigravity_used_pct: u32,
+    pub antigravity_cli_version: Option<String>,
 }
 
 impl Default for ExtState {
@@ -324,6 +344,7 @@ impl Default for ExtState {
             transfer_qr_open: false,
             transfer_peers: vec![],
             transfer_peers_open: false,
+            transfer_text_open: false,
             transfer_receive_dir: String::new(),
             transfer_alias: "Veyntic PC".into(),
             transfer_status: "未啟動（待機零耗能）".into(),
@@ -353,6 +374,12 @@ impl Default for ExtState {
             update_status: format!("v{} 已是最新", veyntic_ext::EXT_VERSION),
             update_download_url: None,
             update_sha256: None,
+            suppress_windows_toast_banners: false,
+            music_lyrics_enabled: true,
+            current_lyric_line: String::new(),
+            show_antigravity_quota: true,
+            antigravity_used_pct: 0,
+            antigravity_cli_version: None,
         }
     }
 }

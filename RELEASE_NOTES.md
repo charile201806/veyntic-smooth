@@ -1,32 +1,31 @@
-# Veyntic Smooth v3.6.0 發行說明
+# Veyntic v3.7.0 發行說明（草稿）
 
-**發佈日期**：2026-12-29  
-**起始版本**：`v3.6.0`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 核心重構）  
+**版本**：`v3.7.0`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
 
 ---
 
-## 主要亮點
+## 本版重點（v3.7.0 升級衝刺）
 
-### 1. 以 Smooth 原生 Rust 引擎為核心重構
-- 徹底取代舊版 v3 原型，直接承接 Smooth 的極致輕量與原生毛玻璃質感。
-- 實測待機表現：**CPU 0.43%**、**Private Memory 21.05 MB**，Release 壓縮包僅 **2.28 MB**。
-- 完整沿用既有 `%LOCALAPPDATA%\Smooth\` 設定與待辦；首次啟動若無設定，自動初始化台灣繁體中文預設配置（無須額外下載任何元件，零寫死個人姓名）。
-
-### 2. 主面板「工具」分頁整合 4 大功能
-1. **跨裝置快傳**：Web Drop（純 Rust 本機 QR Code、6 位數一次性配對碼、RFC1918 私有區網限制、速率限制、`HEAD` + `Range` `206` 斷點續傳、防 Zip-Slip）＋ LocalSend v2 區網互傳。
-2. **智慧省電（SmartPower）**：不切電源計畫、不改亮度與更新率；EPP 三段切換與低負載自動微調；一鍵自動背景程序降權（內建防誤傷保護名單＋WASAPI 動態保護發聲音訊程序）；Write-Ahead Undo 先落盤再修改、退出自動還原。
-3. **即時字幕（Gemini Live Translate）**：純 Rust WASAPI Loopback 16kHz 單聲道 PCM 擷取、雙向 WebSocket 串流與獨立極簡雙語懸浮字幕條（無焦點、滑鼠穿透、支援拖曳調整位置、靜音自動淡出）。
-4. **雙向自動更新**：SHA-256 校驗、先執行 SmartPower 全還原再交由 `<1 MB` `veyntic-guard.exe` 原地安全替換重啟；完整相容既有 v2 動態島 `channels.v3_rust` 一鍵升級與 `v2_stable` 回退。
-
-### 3. Smooth 原生行為 2 項客製修改
-- **通知膠囊鎖定高度**：通知彈出時膠囊高度嚴格鎖定為基準 `46px`，只水平拉長不增高。
-- **工作列覆蓋例外不覆蓋**：支援依執行檔名設定例外名單（含一鍵從目前開啟視窗勾選加入），僅在該螢幕最大化或實際邊界重疊工作列時平滑退讓。
-
-### 4. 安全與品質驗證
-- **全 Workspace 單元測試**：531 passed / 0 failed / 4 ignored，零 Rust 編譯警告。
-- **隱私檢查**：`scripts/Check-Privacy.ps1` 全數通過（零個人路徑、零金鑰、零本機設定檔）。
-- **資安防護**：Gemini API Key 以 Windows DPAPI 加密儲存於 `secrets.bin`；已封堵 Zip-Slip 頂層路徑繞過漏洞。
+1. **快傳三合一（文字／照片／檔案）**
+   - 新增純 Rust Win32 剪貼簿讀取（文字與圖片 `CF_DIB`/`CF_DIBV5` → 無依賴 PNG）。
+   - Web Drop 手機行動網頁升級：支援圖片內嵌縮圖預覽與下載原圖、文字一鍵複製，以及手機端選取照片／檔案／傳送文字上傳區。
+   - 主面板快傳卡補齊 `[傳檔案]` `[傳照片]` `[傳文字]` 與 `[貼上剪貼簿]`。
+2. **可選隱藏 Windows 原生右下角通知橫幅**
+   - 採用非破壞性 Win32 `SetWinEventHook(EVENT_OBJECT_SHOW)` 隱藏原生右下角通知彈窗（**絕不修改 `ToastEnabled` 登錄檔**），通知照常完整送達 Veyntic 底部膠囊。
+3. **品牌獨立化為 `Veyntic`**
+   - 全面更新使用者可見名稱、視窗標題、托盤提示與繁中語系為 `Veyntic`，歡迎頁換上全新 **Veyntic 幾何標誌**。
+   - 獨立設定目錄升級為 `%LOCALAPPDATA%\Veyntic\`，首次啟動自動自 `%LOCALAPPDATA%\Smooth\` 一次性無痛遷移既有排版與待辦（不刪原檔）。
+   - 設定頁「關於」保留完整 GNU GPLv3 上游歸屬聲明。
+4. **修復即時字幕「開啟後沒有視窗」問題**
+   - 修正懸浮字幕條初始 `last_voice` 過期導致一開啟即 `alpha = 0` 的問題。
+   - 開啟瞬間即刻顯示清晰圓角毛玻璃狀態視窗（含連線中、已連線與清楚中文錯誤訊息），並依據 `SPI_GETWORKAREA` 確保視窗位於可見工作區內。
+5. **AI 額度監控新增 Antigravity**
+   - 提供合法乾淨的本機 `antigravity-quota.json` 讀寫與手動校準介面（絕不探測未公開私有介面），可顯示於懸浮列 AI 額度島嶼。
+6. **播放音樂即時同步歌詞**
+   - 雙軌按需啟停：相容既有瀏覽器擴充（`127.0.0.1:47391`）推送，或免外掛自動透過公開 **LRCLIB API** 查詢同步 LRC 歌詞，於底部媒體膠囊副標行（鎖高不變大）與主面板媒體卡即時同步顯示。
+7. **真正的液態玻璃（Liquid Glass）外觀**
+   - 啟用 `Backdrop::Live` 即時背景模糊與色彩鮮活度增強，大幅降低遮蔽型霧白底色不透明度，並繪製雙角度菲涅耳高光邊框（Specular Fresnel Rim）與頂部微折射光帶，套用於工作列島嶼與主面板卡片。
 
 ---
 
@@ -34,12 +33,6 @@
 
 | 檔案名稱 | 大小 | SHA-256 |
 | :--- | :--- | :--- |
-| `Veyntic-win-v3.6.0-rust-x64.zip` | `2,393,986 bytes`（2.28 MB） | `1c9a37a904282ef42894220831b24340c6c9d0d7f859d696ca0c788dc45e8906` |
+| `Veyntic-win-v3.7.0-rust-x64.zip` | `2,440,753 bytes`（2.33 MB） | `62979b1fa5d00cea9084d5c3f7ebc1485eeca567ef3eb24db7912e8ba5179fa4` |
 
-壓縮包內含：
-- `Veyntic.exe`（4,746,240 bytes）
-- `veyntic-guard.exe`（398,848 bytes）
-- `LICENSE`（GNU GPLv3）
-- `NOTICE`（上游 `fursonek/smooth` 歸屬與修改聲明）
-
-> **注意**：可先使用 `.\Veyntic.exe --try` 安全並排試跑體驗，不會影響現有桌面工作列。
+壓縮包內含：`Veyntic.exe`、`veyntic-guard.exe`、`LICENSE`（GNU GPLv3）、`NOTICE`。

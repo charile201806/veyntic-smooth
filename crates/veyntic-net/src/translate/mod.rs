@@ -91,6 +91,9 @@ impl TranslateCallbacks for ControllerCallbacks {
     fn on_status(&self, status: &str) {
         if let Ok(mut g) = self.state.lock() {
             g.snapshot.status_message = status.to_string();
+            if let Some(ref overlay) = g.overlay {
+                overlay.update_status(status);
+            }
         }
     }
 
@@ -98,7 +101,10 @@ impl TranslateCallbacks for ControllerCallbacks {
         let safe = sanitize_error_message(error);
         if let Ok(mut g) = self.state.lock() {
             g.snapshot.status_message = safe.clone();
-            g.snapshot.last_error = Some(safe);
+            g.snapshot.last_error = Some(safe.clone());
+            if let Some(ref overlay) = g.overlay {
+                overlay.update_error(&safe);
+            }
         }
     }
 }
@@ -201,7 +207,10 @@ impl LiveTranslateController {
                     let safe = sanitize_error_message(&err);
                     if let Ok(mut g) = audio_state.lock() {
                         g.snapshot.status_message = safe.clone();
-                        g.snapshot.last_error = Some(safe);
+                        g.snapshot.last_error = Some(safe.clone());
+                        if let Some(ref overlay) = g.overlay {
+                            overlay.update_error(&safe);
+                        }
                     }
                 }
             })

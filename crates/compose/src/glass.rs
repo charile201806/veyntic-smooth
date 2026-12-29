@@ -216,9 +216,21 @@ impl Glass {
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back.
+                    // 液態玻璃強化背景色彩鮮活度，避免模糊後顯得混濁霧灰。
                     let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
+                    let sat = match (p.liquid, p.dark) {
+                        (true, true) => 1.75,
+                        (true, false) => 1.55,
+                        (false, true) => 1.55,
+                        (false, false) => 1.35,
+                    };
+                    let sat_fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, sat);
+                    let fx = if p.liquid {
+                        // 液態玻璃串接柔和模糊與色彩鮮活度增強，避免即時背景生硬或霧灰
+                        Effect::blur(sat_fx.cast::<IGraphicsEffectSource>()?, 18.0)
+                    } else {
+                        sat_fx
+                    };
                     let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
                     brush.SetSourceParameter(h!("behind"), &behind)?;
                     self.backdrop.SetBrush(&brush)?;
@@ -253,16 +265,43 @@ impl Glass {
         let tint = c.CreateLinearGradientBrush()?;
         tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+        if p.liquid {
+            // 頂部微折射光帶（Top Specular Sheen）：只混合 RGB、嚴格壓低 alpha 避免又變回乳白色
+            let top = Color {
+                a: (p.tint.0.a + 0.09).min(0.30),
+                ..p.tint.0.mix(Color::WHITE, 0.45)
+            };
+            tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(top))?)?;
+            tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.24, ui_color(p.tint.0))?)?;
+            tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+        } else {
+            tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
+            tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+        }
         self.tint.SetBrush(&tint)?;
 
         let rim = c.CreateLinearGradientBrush()?;
-        rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
-        rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
+        let rim_shape = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+        if p.liquid {
+            // 雙角度菲涅耳高光邊框（Specular Fresnel Rim）：左上亮白晶透 → 中段冰藍微折射 → 右下冷白反光邊
+            rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            rim.SetEndPoint(Vector2 { X: 1.0, Y: 1.0 })?;
+            let ice = smooth_shapes::color::rgb(0xb8e0ff);
+            let highlight = Color::WHITE.alpha(if p.dark { 0.85 } else { 0.98 });
+            let mid = ice.alpha(if p.dark { 0.18 } else { 0.20 });
+            let bounce = ice.alpha(if p.dark { 0.48 } else { 0.62 });
+            rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(highlight))?)?;
+            rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.45, ui_color(mid))?)?;
+            rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(bounce))?)?;
+            rim_shape.SetStrokeThickness(1.35)?;
+        } else {
+            rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
+            rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
+            rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
+            rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
+            rim_shape.SetStrokeThickness(1.0)?;
+        }
+        rim_shape.SetStrokeBrush(&rim)?;
 
         self.shadow.SetBrush(&s.shadow)?;
         let r = s.shadow_reach;

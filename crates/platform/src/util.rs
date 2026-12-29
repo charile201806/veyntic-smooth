@@ -48,13 +48,42 @@ pub fn take(p: PWSTR) -> String {
     }
 }
 
-/// `%LOCALAPPDATA%\Smooth`, or `SMOOTH_HOME` for tests and portable use.
+/// 複製目錄內容（用於首次從舊版 `%LOCALAPPDATA%\Smooth` 無痛遷移至 `%LOCALAPPDATA%\Veyntic`，不刪除原檔）。
+fn copy_dir_if_missing(src: &Path, dst: &Path) {
+    if !src.is_dir() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dst);
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_if_missing(&from, &to);
+        } else if !to.exists() {
+            let _ = std::fs::copy(&from, &to);
+        }
+    }
+}
+
+/// `%LOCALAPPDATA%\Veyntic`，或 `SMOOTH_HOME`（測試與可攜模式）。
+/// 若 `%LOCALAPPDATA%\Veyntic` 尚不存在且舊版 `%LOCALAPPDATA%\Smooth` 存在，
+/// 首次啟動自動一次性無痛複製遷移既有設定與待辦（保留原檔不刪除）。
 pub fn data_dir() -> PathBuf {
     if let Some(p) = std::env::var_os("SMOOTH_HOME") {
         return p.into();
     }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join(smooth_core::APP)
+    let target = base.join(smooth_core::APP);
+    if !target.exists() {
+        let legacy = base.join("Smooth");
+        if legacy.is_dir() {
+            copy_dir_if_missing(&legacy, &target);
+        }
+    }
+    target
 }
 
 pub fn now() -> i64 {

@@ -13,6 +13,7 @@ use smooth_core::edit::TextBox;
 use smooth_platform::{util, wins};
 use std::path::PathBuf;
 use std::sync::Arc;
+use veyntic_ext::ai_quota;
 use veyntic_ext::config::{self, NonOverlayMode};
 use veyntic_ext::power::EppProfile;
 use veyntic_ext::transfer::{TransferConfig, TransferSnapshot};
@@ -115,6 +116,13 @@ impl App {
         self.st.ext.translate_model = s.translate_model.clone();
         self.st.ext.translate_target_lang = s.translate_target_lang.clone();
         self.st.ext.update_auto_check = s.auto_check_updates;
+        self.st.ext.suppress_windows_toast_banners = s.suppress_windows_toast_banners;
+        self.st.ext.music_lyrics_enabled = s.music_lyrics_enabled;
+        self.st.ext.show_antigravity_quota = s.show_antigravity_quota;
+        // 載入 Antigravity 本機配額狀態並偵測官方 agy CLI 版本（絕不探測未公開連接埠）
+        let agy_data = ai_quota::load_antigravity_quota();
+        self.st.ext.antigravity_used_pct = agy_data.primary_window().map(|w| w.used_percent().round() as u32).unwrap_or(0);
+        self.st.ext.antigravity_cli_version = ai_quota::detect_agy_cli_version();
         // 自動檢查 DPAPI 金鑰（首次啟動若偵測到舊版 %LOCALAPPDATA%\Nexora\gemini.key 會自動安全遷移）
         self.st.ext.translate_has_api_key = config::has_gemini_api_key();
 
@@ -125,6 +133,9 @@ impl App {
         self.sync_power_snapshot();
         self.sync_non_overlay_follow();
         self.refresh_open_windows_for_rules();
+        if s.music_lyrics_enabled {
+            self.ensure_ext_poll();
+        }
 
         // 若啟用自動檢查更新，啟動延遲 8 秒於背景檢查 channels.v3_rust（不阻塞啟動）
         if s.auto_check_updates && !self.run.hands_off {
@@ -174,6 +185,26 @@ impl App {
                 self.st.ext.translate_status = err;
             } else if !snap.status_message.is_empty() {
                 self.st.ext.translate_status = snap.status_message;
+            }
+        }
+
+        // 同步播放音樂即時歌詞（僅在開啟開關且有正在播放的曲目時更新）
+        if self.ext_rt.settings.music_lyrics_enabled {
+            if let Some(track) = &self.st.track {
+                self.ext_rt.lyrics.update_media(&track.title, &track.artist, track.playing, track.now(), track.duration);
+                let next_line = self
+                    .ext_rt
+                    .lyrics
+                    .current_lyric()
+                    .map(|l| l.primary)
+                    .unwrap_or_default();
+                if next_line != self.st.ext.current_lyric_line {
+                    self.st.ext.current_lyric_line = next_line;
+                    self.dirty |= topic::MEDIA;
+                }
+            } else if !self.st.ext.current_lyric_line.is_empty() {
+                self.st.ext.current_lyric_line.clear();
+                self.dirty |= topic::MEDIA;
             }
         }
 
@@ -689,6 +720,117 @@ impl App {
                 self.ext_rt.save_settings();
                 self.set(move |c| c.alerts.pill_lock_height_on_notify = next);
             }
+            ExtAct::ToggleTransferTextBox => {
+                self.st.ext.transfer_text_open ^= true;
+                if self.st.ext.transfer_text_open {
+                    self.st.drafts.insert(Field::TransferText, TextBox::default());
+                    self.set_field(Some(Field::TransferText));
+                } else if self.st.field == Some(Field::TransferText) {
+                    self.set_field(None);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            ExtAct::ShareTransferFile => {
+                if !self.st.ext.transfer_running {
+                    self.handle_ext_act(ExtAct::ToggleTransfer);
+                }
+                if let Some(file) = pick_path_dialog(false) {
+                    let res = self.ext_rt.transfer.lock().ok().map(|t| t.add_web_share_file(&file));
+                    match res {
+                        Some(Ok(item)) => self.say("已加入快傳分享", &item.title),
+                        Some(Err(e)) => self.say("加入快傳失敗", &e),
+                        None => {}
+                    }
+                    self.st.ext.transfer_qr_open = true;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            ExtAct::ShareTransferPhoto => {
+                if !self.st.ext.transfer_running {
+                    self.handle_ext_act(ExtAct::ToggleTransfer);
+                }
+                if let Some(file) = pick_path_dialog(false) {
+                    let res = self.ext_rt.transfer.lock().ok().map(|t| t.share_photo_file(&file, None));
+                    match res {
+                        Some(Ok(msg)) => self.say("已分享照片至手機", &msg),
+                        Some(Err(e)) => self.say("分享照片失敗", &e),
+                        None => {}
+                    }
+                    self.st.ext.transfer_qr_open = true;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            ExtAct::ShareClipboardContent => {
+                if !self.st.ext.transfer_running {
+                    self.handle_ext_act(ExtAct::ToggleTransfer);
+                }
+                // 優先分享剪貼簿圖片（如螢幕截圖），若無圖片則分享剪貼簿文字
+                let img_res = self.ext_rt.transfer.lock().ok().map(|t| t.share_clipboard_image(None));
+                if let Some(Ok(msg)) = img_res {
+                    self.say("已分享剪貼簿圖片", &msg);
+                    self.st.ext.transfer_qr_open = true;
+                    self.dirty |= topic::VIEW;
+                    return;
+                }
+                let txt_res = self.ext_rt.transfer.lock().ok().map(|t| t.share_clipboard_text(None));
+                match txt_res {
+                    Some(Ok(msg)) => {
+                        self.say("已分享剪貼簿文字", &msg);
+                        self.st.ext.transfer_qr_open = true;
+                        self.dirty |= topic::VIEW;
+                    }
+                    Some(Err(e)) => self.say("跨裝置快傳", &e),
+                    None => {}
+                }
+            }
+            ExtAct::ToggleSuppressNativeToast => {
+                let next = !self.st.ext.suppress_windows_toast_banners;
+                self.ext_rt.settings.suppress_windows_toast_banners = next;
+                self.ext_rt.save_settings();
+                self.st.ext.suppress_windows_toast_banners = next;
+                if let Ok(mut sup) = self.ext_rt.toast_suppressor.lock() {
+                    sup.set_enabled(next);
+                }
+                self.say("通知設定", if next { "已隱藏 Windows 原生右下角通知橫幅" } else { "已恢復顯示 Windows 原生通知橫幅" });
+                self.dirty |= topic::VIEW;
+            }
+            ExtAct::ToggleMusicLyrics => {
+                let next = !self.st.ext.music_lyrics_enabled;
+                self.ext_rt.settings.music_lyrics_enabled = next;
+                self.ext_rt.save_settings();
+                self.st.ext.music_lyrics_enabled = next;
+                if next {
+                    self.ext_rt.lyrics.start();
+                } else {
+                    self.ext_rt.lyrics.stop();
+                    self.st.ext.current_lyric_line.clear();
+                }
+                self.ensure_ext_poll();
+                self.dirty |= topic::VIEW | topic::MEDIA;
+            }
+            ExtAct::ToggleAntigravityQuota => {
+                let next = !self.st.ext.show_antigravity_quota;
+                self.ext_rt.settings.show_antigravity_quota = next;
+                self.ext_rt.save_settings();
+                self.st.ext.show_antigravity_quota = next;
+                self.dirty |= topic::VIEW | topic::LIMITS;
+            }
+            ExtAct::CalibrateAntigravity(pct) => {
+                if let Err(e) = ai_quota::set_quick_calibration(pct as f32, ai_quota::FIVE_HOUR_WINDOW_SECS) {
+                    self.say("Antigravity 校準失敗", &e);
+                } else {
+                    self.st.ext.antigravity_used_pct = pct;
+                    self.say("Antigravity 額度", &format!("已更新為 {pct}%（5 小時視窗）"));
+                }
+                self.dirty |= topic::VIEW | topic::LIMITS;
+            }
+            ExtAct::OpenAntigravityQuotaFile => {
+                let path = ai_quota::antigravity_quota_path();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                    let _ = util::open(&parent.to_string_lossy());
+                }
+            }
         }
     }
 
@@ -761,6 +903,26 @@ impl App {
                     }
                     self.set_field(None);
                     self.dirty |= topic::VIEW;
+                }
+            }
+            Field::TransferText => {
+                if !text.is_empty() {
+                    if !self.st.ext.transfer_running {
+                        self.handle_ext_act(ExtAct::ToggleTransfer);
+                    }
+                    let res = self.ext_rt.transfer.lock().ok().map(|t| t.share_text(&text, None));
+                    match res {
+                        Some(Ok(msg)) => {
+                            self.st.ext.transfer_text_open = false;
+                            self.st.ext.transfer_qr_open = true;
+                            self.say("已分享文字至手機", &msg);
+                        }
+                        Some(Err(e)) => self.say("分享文字失敗", &e),
+                        None => {}
+                    }
+                    self.st.drafts.insert(Field::TransferText, TextBox::default());
+                    self.set_field(None);
+                    self.dirty |= topic::VIEW | topic::EDIT;
                 }
             }
             _ => {}

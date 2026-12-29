@@ -1610,18 +1610,23 @@ impl App {
             },
             reduced: !sys.animations,
         };
-        self.st.pal = Palette::new(dark, accent, cfg.look.tint);
+        let liquid = cfg.look.glass == Glass::Liquid;
+        self.st.pal = Palette::new_with_liquid(dark, accent, cfg.look.tint, liquid);
         if crate::icons::LIGHT.swap(!dark, Relaxed) == dark {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
         }
         self.tray_pictures();
     }
-    /// Without transparency in Windows there is nothing to blur.
+    /// 僅在選用純色，或 Windows 關閉透明效果且非「液態玻璃」時才退回不透明底色。
     fn solid(&self) -> bool {
-        !self.st.look.transparency || self.st.cfg.look.glass == Glass::Solid
+        self.st.cfg.look.glass == Glass::Solid
+            || (!self.st.look.transparency && self.st.cfg.look.glass != Glass::Liquid)
     }
+    /// 液態玻璃在 Windows 關閉透明效果或非 Win11 時，自動改用模糊桌布折射背景維持晶透質感。
     fn wallpaper_glass(&self) -> bool {
-        self.st.cfg.look.glass == Glass::Wallpaper || (self.st.cfg.look.glass == Glass::Live && !util::win11())
+        self.st.cfg.look.glass == Glass::Wallpaper
+            || (self.st.cfg.look.glass == Glass::Liquid && (!self.st.look.transparency || !util::win11()))
+            || (self.st.cfg.look.glass == Glass::Live && !util::win11())
     }
     pub fn restyle(&mut self) {
         let solid = self.solid();

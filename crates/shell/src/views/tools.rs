@@ -5,15 +5,18 @@ use crate::ui::*;
 use smooth_core::color::{rgb, Color};
 use smooth_core::{rect, Rect};
 
-const CARD_GAP: f32 = 8.0;
+const CARD_GAP: f32 = 7.0;
 const PAD: f32 = 12.0;
 
 /// 計算工具分頁目前展開狀態下的總內容高度（供主面板捲動區使用）。
 pub fn height(st: &State) -> f32 {
     let e = &st.ext;
     let mut h = 0.0;
-    // 1. 跨裝置快傳卡
-    let mut c1 = 108.0;
+    // 1. 跨裝置快傳卡（含完整 26px 高的三合一分享按鈕列）
+    let mut c1 = 144.0;
+    if e.transfer_text_open {
+        c1 += 42.0;
+    }
     if e.transfer_running && e.transfer_qr_open && e.transfer_qr.is_some() {
         c1 += 176.0;
     }
@@ -27,17 +30,17 @@ pub fn height(st: &State) -> f32 {
     h += c1 + CARD_GAP;
 
     // 2. 智慧省電卡
-    h += 130.0 + CARD_GAP;
+    h += 118.0 + CARD_GAP;
 
     // 3. 即時字幕卡
-    let mut c3 = 128.0;
+    let mut c3 = 116.0;
     if e.translate_key_open {
-        c3 += 46.0;
+        c3 += 42.0;
     }
     h += c3 + CARD_GAP;
 
     // 4. 版本更新列
-    h += 54.0 + 4.0;
+    h += 52.0 + 4.0;
     h
 }
 
@@ -59,14 +62,15 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
     let show_qr = e.transfer_running && e.transfer_qr_open && e.transfer_qr.is_some();
     let show_peers = e.transfer_running && e.transfer_peers_open;
     let peer_rows = if show_peers { e.transfer_peers.len().clamp(1, 4) } else { 0 };
-    let card_h = 108.0
+    let card_h = 144.0
+        + if e.transfer_text_open { 42.0 } else { 0.0 }
         + if show_qr { 176.0 } else { 0.0 }
         + if show_peers { 10.0 + peer_rows as f32 * 34.0 } else { 0.0 }
         + if e.pending_incoming.is_some() { 44.0 } else { 0.0 };
 
     let card = a.cut_top(card_h);
     ui.card(card);
-    let mut r = card.inset(PAD, 10.0);
+    let mut r = card.inset(PAD, 9.0);
 
     // 標題列
     let mut top = r.cut_top(30.0);
@@ -105,7 +109,7 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
     } else {
         ui.text("手機掃碼免裝 App · 支援斷點續傳", row1, 11.5, 400, c.faint);
     }
-    r.cut_top(7.0);
+    r.cut_top(6.0);
 
     // 第三列：LocalSend 區網裝置
     let mut row2 = r.cut_top(26.0);
@@ -124,6 +128,30 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
         "區網 LocalSend：啟動後自動探索".into()
     };
     ui.text(&peer_info, row2, 11.5, 400, c.dim);
+    r.cut_top(6.0);
+
+    // 第四列：三合一快速分享按鈕（傳檔案／傳照片／傳文字／貼上剪貼簿，與上方兩列完全等高 26px）
+    let share_row = r.cut_top(26.0);
+    let cols = share_row.columns(4, 5.0);
+    ui.button(cols[0], None, "傳檔案", Kind::Normal, Act::Ext(ExtAct::ShareTransferFile));
+    ui.button(cols[1], None, "傳照片", Kind::Normal, Act::Ext(ExtAct::ShareTransferPhoto));
+    ui.button(
+        cols[2],
+        None,
+        "傳文字",
+        if e.transfer_text_open { Kind::Primary } else { Kind::Normal },
+        Act::Ext(ExtAct::ToggleTransferTextBox),
+    );
+    ui.button(cols[3], None, "貼上剪貼簿", Kind::Normal, Act::Ext(ExtAct::ShareClipboardContent));
+
+    // 原地展開「傳文字」輸入框
+    if e.transfer_text_open {
+        r.cut_top(8.0);
+        let mut tr_row = r.cut_top(34.0);
+        ui.button(tr_row.cut_right(54.0), None, "送出", Kind::Primary, Act::Submit(Field::TransferText));
+        tr_row.cut_right(5.0);
+        ui.field(tr_row, Field::TransferText, "輸入要傳到手機的文字或網址（Enter 送出）", None, 12.0);
+    }
 
     // 原地展開 QR Code 點陣（純 Rust 本機產生，高對比白底黑格）
     if show_qr {
@@ -211,9 +239,9 @@ fn draw_qr_matrix(ui: &mut Ui, area: Rect, size: usize, modules: &[bool]) {
 fn draw_power_card(ui: &mut Ui, a: &mut Rect) {
     let (st, c) = (ui.st, ui.c);
     let e = &st.ext;
-    let card = a.cut_top(130.0);
+    let card = a.cut_top(118.0);
     ui.card(card);
-    let mut r = card.inset(PAD, 10.0);
+    let mut r = card.inset(PAD, 8.0);
 
     // 標題列
     let mut top = r.cut_top(30.0);
@@ -235,7 +263,7 @@ fn draw_power_card(ui: &mut Ui, a: &mut Rect) {
         None => e.power_status.clone(),
     };
     ui.text(&sub, rect(top.x, top.y + 16.0, top.w, 14.0), 11.0, 400, c.dim);
-    r.cut_top(8.0);
+    r.cut_top(6.0);
 
     // EPP 三段切換
     let mut epp_row = r.cut_top(30.0);
@@ -246,7 +274,7 @@ fn draw_power_card(ui: &mut Ui, a: &mut Rect) {
         ("效能".to_string(), e.power_epp_mode == EppPreset::Performance, Act::Ext(ExtAct::SetEppPreset(EppPreset::Performance))),
     ];
     ui.segments(epp_row, &segs);
-    r.cut_top(8.0);
+    r.cut_top(6.0);
 
     // 自動防誤傷背景降權開關
     let bg_row = r.cut_top(30.0);
@@ -262,10 +290,10 @@ fn draw_power_card(ui: &mut Ui, a: &mut Rect) {
 fn draw_translate_card(ui: &mut Ui, a: &mut Rect) {
     let (st, c) = (ui.st, ui.c);
     let e = &st.ext;
-    let card_h = 128.0 + if e.translate_key_open { 46.0 } else { 0.0 };
+    let card_h = 116.0 + if e.translate_key_open { 42.0 } else { 0.0 };
     let card = a.cut_top(card_h);
     ui.card(card);
-    let mut r = card.inset(PAD, 10.0);
+    let mut r = card.inset(PAD, 8.0);
 
     // 標題列
     let mut top = r.cut_top(30.0);
@@ -281,7 +309,7 @@ fn draw_translate_card(ui: &mut Ui, a: &mut Rect) {
     top.cut_left(7.0);
     ui.text("即時字幕（Gemini Live）", rect(top.x, top.y, top.w, 17.0), 13.5, 600, c.text);
     ui.text(&e.translate_status, rect(top.x, top.y + 16.0, top.w, 14.0), 11.0, 400, c.dim);
-    r.cut_top(8.0);
+    r.cut_top(6.0);
 
     // 譯文語言切換
     let mut lang_row = r.cut_top(30.0);
@@ -297,7 +325,7 @@ fn draw_translate_card(ui: &mut Ui, a: &mut Rect) {
         .map(|(label, code)| (label.to_string(), e.translate_target_lang == code, Act::Ext(ExtAct::SetTranslateLang(code.into()))))
         .collect();
     ui.segments(lang_row, &items);
-    r.cut_top(8.0);
+    r.cut_top(6.0);
 
     // 字幕位置調整與 API Key 入口
     let mut ctl = r.cut_top(28.0);
