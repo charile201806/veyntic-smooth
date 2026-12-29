@@ -51,6 +51,9 @@ pub struct ExtSettings {
     /// 區網顯示名稱（空字串時預設採用系統主機名稱，絕不寫死個人稱呼）
     #[serde(default)]
     pub transfer_device_name: String,
+    /// 快傳收到手機 .heic / .heif 照片時自動轉為通用 .jpg（預設開啟）
+    #[serde(default = "default_true")]
+    pub transfer_convert_heic_to_jpg: bool,
     /// Gemini Live Translate 模型 ID
     #[serde(default = "default_translate_model")]
     pub translate_model: String,
@@ -101,6 +104,7 @@ impl Default for ExtSettings {
             power_protected_processes: Vec::new(),
             transfer_save_dir: None,
             transfer_device_name: String::new(),
+            transfer_convert_heic_to_jpg: true,
             translate_model: default_translate_model(),
             translate_target_lang: default_translate_lang(),
             translate_overlay_pos: None,

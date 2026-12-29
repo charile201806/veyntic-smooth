@@ -1370,6 +1370,10 @@ impl App {
                 if self.game {
                     self.after(Tick::Windows, 40);
                 }
+                // 前景視窗切換時立即重估工作列不覆蓋例外規則，確保切離例外軟體後工作列即刻滑回
+                if !self.st.ext.non_overlay_rules.is_empty() {
+                    self.after(Tick::Look, 40);
+                }
             }
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Windows(wins::Change::Bubble(h)) => {

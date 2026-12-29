@@ -172,12 +172,13 @@ pub fn remove_non_overlay_rule(rules: &mut Vec<String>, exe_name: &str) -> bool 
 
 /// 純函式核心判定：計算指定螢幕上的 Smooth 工作列是否應針對例外軟體執行退讓。
 ///
-/// 觸發條件（多螢幕彼此獨立、小浮動未重疊視窗絕不誤觸）：
-/// 1. 視窗所屬執行檔必須命中 `rules`；
-/// 2. 視窗屬於目標螢幕（其中心點落於 `monitor_rect` 內，或與 `monitor_rect` 有實質重疊）；
+/// 觸發條件（多螢幕彼此獨立、小浮動未重疊視窗絕不誤觸、切換視窗立即恢復工作列）：
+/// 1. 目前前景視窗（`is_foreground == true`）所屬執行檔必須命中 `rules`；
+///    若已切換至其他未在名單內的軟體或桌面，即使例外軟體仍在背景最大化未最小化，也立即回傳 `RetreatAction::None` 讓工作列恢復顯示；
+/// 2. 該前景視窗必須位於目標螢幕（中心點落於 `monitor_rect` 內，或與 `monitor_rect` 有實質重疊）；
 /// 3. 且滿足以下任一條件：
-///    - 該視窗在目標螢幕處於**最大化**狀態；或
-///    - 該視窗為**前景視窗**，且其 `DWMWA_EXTENDED_FRAME_BOUNDS` 與 `taskbar_rect` **實際重疊**。
+///    - 該前景視窗在目標螢幕處於**最大化**狀態，或其邊界與 `taskbar_rect` **實際重疊**；或
+///    - 該前景視窗為同一個例外軟體的小型子對話框，且同螢幕後方正有同一軟體的最大化視窗（避免在例外軟體內開啟小彈窗時工作列閃跳）。
 pub fn evaluate_window_retreat_pure(
     windows: &[VisibleWindowInfo],
     monitor_rect: PixelRect,
@@ -189,24 +190,32 @@ pub fn evaluate_window_retreat_pure(
         return RetreatAction::None;
     }
 
-    // 優先檢查前景視窗，其次檢查在目標螢幕最大化的命中視窗
-    let mut matched_hwnd: Option<isize> = None;
+    // 僅依據目前的前景焦點視窗決定是否退讓；切換到其他視窗或桌面時立即恢復工作列
+    let Some(fg) = windows.iter().find(|w| w.is_foreground) else {
+        return RetreatAction::None;
+    };
 
-    for win in windows {
-        if !matches_non_overlay_rule(&win.exe_name, rules) {
-            continue;
-        }
-        if !is_window_on_monitor(&win.bounds, &monitor_rect) {
-            continue;
-        }
-        if win.is_foreground && (win.is_maximized || win.bounds.intersects(&taskbar_rect)) {
-            matched_hwnd = Some(win.hwnd);
-            break;
-        }
-        if win.is_maximized && matched_hwnd.is_none() {
-            matched_hwnd = Some(win.hwnd);
-        }
+    if !matches_non_overlay_rule(&fg.exe_name, rules) {
+        return RetreatAction::None;
     }
+    if !is_window_on_monitor(&fg.bounds, &monitor_rect) {
+        return RetreatAction::None;
+    }
+
+    let matched_hwnd = if fg.is_maximized || fg.bounds.intersects(&taskbar_rect) {
+        Some(fg.hwnd)
+    } else {
+        // 若前景視窗是同一例外軟體開啟的小彈窗，且同螢幕後方有該軟體的最大化主視窗，維持退讓避免閃爍
+        let fg_exe = normalize_exe_name(&fg.exe_name);
+        windows
+            .iter()
+            .find(|w| {
+                w.is_maximized
+                    && normalize_exe_name(&w.exe_name) == fg_exe
+                    && is_window_on_monitor(&w.bounds, &monitor_rect)
+            })
+            .map(|w| w.hwnd)
+    };
 
     match matched_hwnd {
         None => RetreatAction::None,
@@ -492,18 +501,115 @@ mod tests {
     }
 
     #[test]
-    fn maximized_matched_window_on_target_monitor_triggers_retreat() {
+    fn maximized_matched_window_in_foreground_triggers_retreat() {
         let (monitor, taskbar) = sample_monitor();
-        let rules = vec!["excel.exe".to_string()];
+        let rules = vec!["antigravity.exe".to_string()];
         let windows = vec![VisibleWindowInfo {
             hwnd: 404,
             pid: 2001,
-            exe_name: "excel.exe".to_string(),
-            title: "Sheet".to_string(),
+            exe_name: "Antigravity.exe".to_string(),
+            title: "Antigravity".to_string(),
+            bounds: PixelRect::new(0, 0, 1920, 1080),
+            is_maximized: true,
+            is_foreground: true,
+        }];
+        assert_eq!(
+            evaluate_window_retreat_pure(
+                &windows,
+                monitor,
+                taskbar,
+                &rules,
+                NonOverlayMode::AutoHideSlideOut
+            ),
+            RetreatAction::AutoHideSlideOut
+        );
+    }
+
+    #[test]
+    fn switching_away_from_maximized_matched_window_restores_taskbar() {
+        let (monitor, taskbar) = sample_monitor();
+        let rules = vec!["antigravity.exe".to_string()];
+        let windows = vec![
+            VisibleWindowInfo {
+                hwnd: 404,
+                pid: 2001,
+                exe_name: "Antigravity.exe".to_string(),
+                title: "Antigravity".to_string(),
+                bounds: PixelRect::new(0, 0, 1920, 1080),
+                is_maximized: true,
+                is_foreground: false,
+            },
+            VisibleWindowInfo {
+                hwnd: 505,
+                pid: 3001,
+                exe_name: "chrome.exe".to_string(),
+                title: "Browser".to_string(),
+                bounds: PixelRect::new(200, 100, 1400, 900),
+                is_maximized: false,
+                is_foreground: true,
+            },
+        ];
+        assert_eq!(
+            evaluate_window_retreat_pure(
+                &windows,
+                monitor,
+                taskbar,
+                &rules,
+                NonOverlayMode::AutoHideSlideOut
+            ),
+            RetreatAction::None
+        );
+    }
+
+    #[test]
+    fn focusing_desktop_with_background_maximized_matched_window_restores_taskbar() {
+        let (monitor, taskbar) = sample_monitor();
+        let rules = vec!["antigravity.exe".to_string()];
+        let windows = vec![VisibleWindowInfo {
+            hwnd: 404,
+            pid: 2001,
+            exe_name: "Antigravity.exe".to_string(),
+            title: "Antigravity".to_string(),
             bounds: PixelRect::new(0, 0, 1920, 1080),
             is_maximized: true,
             is_foreground: false,
         }];
+        assert_eq!(
+            evaluate_window_retreat_pure(
+                &windows,
+                monitor,
+                taskbar,
+                &rules,
+                NonOverlayMode::AutoHideSlideOut
+            ),
+            RetreatAction::None
+        );
+    }
+
+    #[test]
+    fn same_app_dialog_over_maximized_window_keeps_retreat() {
+        let (monitor, taskbar) = sample_monitor();
+        let rules = vec!["antigravity.exe".to_string()];
+        let windows = vec![
+            VisibleWindowInfo {
+                hwnd: 404,
+                pid: 2001,
+                exe_name: "Antigravity.exe".to_string(),
+                title: "Antigravity".to_string(),
+                bounds: PixelRect::new(0, 0, 1920, 1080),
+                is_maximized: true,
+                is_foreground: false,
+            },
+            VisibleWindowInfo {
+                hwnd: 405,
+                pid: 2001,
+                exe_name: "Antigravity.exe".to_string(),
+                title: "Settings".to_string(),
+                bounds: PixelRect::new(500, 300, 1100, 700),
+                is_maximized: false,
+                is_foreground: true,
+            },
+        ];
         assert_eq!(
             evaluate_window_retreat_pure(
                 &windows,

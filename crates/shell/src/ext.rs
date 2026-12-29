@@ -113,6 +113,7 @@ impl App {
         } else {
             s.transfer_device_name.clone()
         };
+        self.st.ext.transfer_convert_heic_to_jpg = s.transfer_convert_heic_to_jpg;
         self.st.ext.translate_model = s.translate_model.clone();
         self.st.ext.translate_target_lang = s.translate_target_lang.clone();
         self.st.ext.update_auto_check = s.auto_check_updates;
@@ -386,6 +387,7 @@ impl App {
         if let Some(dir) = &self.ext_rt.settings.transfer_save_dir {
             cfg.receive_dir = dir.clone();
         }
+        cfg.convert_heic_to_jpg = self.ext_rt.settings.transfer_convert_heic_to_jpg;
         cfg
     }
 
@@ -727,6 +729,17 @@ impl App {
                     self.set_field(Some(Field::TransferText));
                 } else if self.st.field == Some(Field::TransferText) {
                     self.set_field(None);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            ExtAct::ToggleTransferHeicToJpg => {
+                let next = !self.ext_rt.settings.transfer_convert_heic_to_jpg;
+                self.ext_rt.settings.transfer_convert_heic_to_jpg = next;
+                self.ext_rt.save_settings();
+                self.st.ext.transfer_convert_heic_to_jpg = next;
+                let tcfg = self.build_transfer_config();
+                if let Ok(mut t) = self.ext_rt.transfer.lock() {
+                    t.update_config(tcfg);
                 }
                 self.dirty |= topic::VIEW;
             }

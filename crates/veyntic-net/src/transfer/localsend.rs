@@ -91,6 +91,7 @@ struct LocalSendShared {
     protocol: String,
     receive_dir: PathBuf,
     auto_accept: bool,
+    convert_heic_to_jpg: bool,
     peers: HashMap<String, LanPeer>,
     sessions: HashMap<String, ReceiveSession>,
     pending: HashMap<String, Arc<(Mutex<PendingDecision>, Condvar)>>,
@@ -139,6 +140,7 @@ impl LocalSendService {
             protocol: "http".to_string(),
             receive_dir,
             auto_accept,
+            convert_heic_to_jpg: true,
             peers: HashMap::new(),
             sessions: HashMap::new(),
             pending: HashMap::new(),
@@ -256,6 +258,13 @@ impl LocalSendService {
     pub fn set_receive_dir(&self, dir: PathBuf) {
         if let Ok(mut guard) = self.shared.lock() {
             guard.receive_dir = dir;
+        }
+    }
+
+    /// 設定收到 HEIC/HEIF 照片時是否自動轉為 JPG
+    pub fn set_convert_heic_to_jpg(&self, enabled: bool) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.convert_heic_to_jpg = enabled;
         }
     }
 
@@ -978,7 +987,7 @@ fn handle_upload(
     let file_id = query.get("fileId").cloned().unwrap_or_default();
     let file_token = query.get("token").cloned().unwrap_or_default();
 
-    let (sender_alias, desc, receive_dir) = {
+    let (sender_alias, desc, receive_dir, convert_heic) = {
         let Ok(guard) = shared.lock() else {
             return write_http_json(stream, "500 Internal Server Error", r#"{"message":"Lock"}"#);
         };
@@ -994,7 +1003,12 @@ fn handle_upload(
         if desc.received {
             return write_http_json(stream, "409 Conflict", r#"{"message":"Already received"}"#);
         }
-        (sess.sender_alias.clone(), desc.clone(), guard.receive_dir.clone())
+        (
+            sess.sender_alias.clone(),
+            desc.clone(),
+            guard.receive_dir.clone(),
+            guard.convert_heic_to_jpg,
+        )
     };
 
     let _ = fs::create_dir_all(&receive_dir);
@@ -1023,8 +1037,16 @@ fn handle_upload(
         written += n as u64;
     }
     file.flush()?;
+    drop(file);
 
-    let file_name = dest_path
+    // 若手機透過 LocalSend 傳送 HEIC / HEIF 照片，依設定自動轉成通用 JPG（保留正確直橫方向）
+    let (final_path, _) = super::image_convert::maybe_convert_incoming_heic_to_jpg(
+        dest_path,
+        &receive_dir,
+        convert_heic,
+    );
+
+    let file_name = final_path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| desc.file_name.clone());
@@ -1044,7 +1066,7 @@ fn handle_upload(
                 sender: sender_alias,
                 kind: "file".to_string(),
                 summary: file_name,
-                saved_path: Some(dest_path),
+                saved_path: Some(final_path),
                 text_content: None,
             },
         );

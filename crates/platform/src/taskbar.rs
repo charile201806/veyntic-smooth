@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::*;
@@ -138,6 +139,14 @@ const CLEAR: PCWSTR = w!("Smooth.Clear");
 const WAS_PLAIN: isize = 1;
 const WAS_LAYERED: isize = 2;
 
+/// 套用 Win11 DWM 隱形與去邊框，消除原生自動隱藏工作列殘留於螢幕底部的 1–2px 頂部白線（同時維持 IsWindowVisible 為真）。
+unsafe fn suppress_dwm_edge(h: HWND, hide: bool) {
+    let cloak = BOOL(if hide { 1 } else { 0 });
+    let border: u32 = if hide { DWMWA_COLOR_NONE } else { DWMWA_COLOR_DEFAULT };
+    let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &border as *const _ as _, size_of::<u32>() as u32);
+    let _ = DwmSetWindowAttribute(h, DWMWA_CLOAK, &cloak as *const _ as _, size_of::<BOOL>() as u32);
+}
+
 /// Out of sight: a window that is entirely see-through also lets the mouse through. To Windows it stays a window that is shown, and it has to.
 /// Programs that change the keyboard layout stop working without a taskbar, and Explorer has nothing to show again.
 /// Waits for Explorer.
@@ -152,6 +161,8 @@ fn clear(h: HWND) {
                 return;
             }
         } else if layered && alpha(h) == Some(0) {
+            // 即使已透明仍重新套用 DWM 去邊框／隱形，防止 Explorer 重繪後於底緣冒出 1px 白線
+            suppress_dwm_edge(h, true);
             return;
         }
         if !layered {
@@ -159,6 +170,8 @@ fn clear(h: HWND) {
         }
         if SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).is_err() {
             solid(h);
+        } else {
+            suppress_dwm_edge(h, true);
         }
     }
 }
@@ -195,6 +208,7 @@ fn solid(h: HWND) {
         if was == 0 {
             return;
         }
+        suppress_dwm_edge(h, false);
         let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
         if was == WAS_PLAIN {
             SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_LAYERED.0 as isize));

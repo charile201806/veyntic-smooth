@@ -73,6 +73,7 @@ struct WebDropState {
     pairing_code: String,
     device_name: String,
     receive_dir: PathBuf,
+    convert_heic_to_jpg: bool,
     items: Vec<WebShareItem>,
     received: Vec<WebDropReceivedEvent>,
     failed_auth_by_ip: HashMap<String, Vec<Instant>>,
@@ -133,6 +134,7 @@ impl WebDropServer {
                 device_name
             },
             receive_dir,
+            convert_heic_to_jpg: true,
             items: initial_items,
             received: Vec::new(),
             failed_auth_by_ip: HashMap::new(),
@@ -204,6 +206,13 @@ impl WebDropServer {
     pub fn set_receive_dir(&self, dir: PathBuf) {
         if let Ok(mut guard) = self.state.lock() {
             guard.receive_dir = dir;
+        }
+    }
+
+    /// 設定收到 HEIC/HEIF 照片時是否自動轉為 JPG
+    pub fn set_convert_heic_to_jpg(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.convert_heic_to_jpg = enabled;
         }
     }
 
@@ -838,10 +847,10 @@ fn handle_upload(
         );
     }
 
-    let receive_dir = state
+    let (receive_dir, convert_heic) = state
         .lock()
-        .map(|g| g.receive_dir.clone())
-        .unwrap_or_else(|_| default_receive_dir());
+        .map(|g| (g.receive_dir.clone(), g.convert_heic_to_jpg))
+        .unwrap_or_else(|_| (default_receive_dir(), true));
     let _ = fs::create_dir_all(&receive_dir);
 
     let dest_path = build_unique_incoming_path(&receive_dir, raw_name);
@@ -884,8 +893,17 @@ fn handle_upload(
         }
     }
     file.flush()?;
+    drop(file);
 
-    let file_name = dest_path
+    // 若手機透過掃碼快傳上傳 HEIC / HEIF 照片，依設定自動轉成通用 JPG（保留正確直橫方向）
+    let (final_path, _) = super::image_convert::maybe_convert_incoming_heic_to_jpg(
+        dest_path,
+        &receive_dir,
+        convert_heic,
+    );
+    let final_size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(written);
+
+    let file_name = final_path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "upload.bin".to_string());
@@ -897,7 +915,7 @@ fn handle_upload(
                 kind: "file".to_string(),
                 sender: format!("手機網頁 ({})", ip_key),
                 summary: file_name.clone(),
-                saved_path: Some(dest_path),
+                saved_path: Some(final_path),
                 text_content: None,
             },
         );
@@ -907,7 +925,7 @@ fn handle_upload(
     let ok = serde_json::json!({
         "ok": true,
         "fileName": file_name,
-        "size": written,
+        "size": final_size,
     })
     .to_string();
     write_json(stream, "200 OK", &ok)

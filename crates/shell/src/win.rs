@@ -224,6 +224,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_MOUSEWHEEL => {
                 push(Ev::Wheel(me, Wheel::new((w.0 >> 16) as i16 as i32), x, y));
             }
+            WM_ERASEBKGND => return LRESULT(1),
             WM_SETCURSOR => {
                 if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
                     SetCursor(Some(c));
@@ -386,13 +387,21 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
         let _ = ChangeWindowMessageFilterEx(show, STRIP, MSGFLT_ALLOW, None);
         let input = CreateWindowExW(common, CLASS, &HSTRING::from(smooth_core::APP), WS_POPUP, x, y, 1, 1, None, None, Some(hi.into()), None).inspect_err(|_| destroy(id(show)))?;
         SetWindowRgn(input, Some(CreateRectRgn(0, 0, 0, 0)), false);
+        use windows::Win32::Graphics::Dwm::*;
+        let on = BOOL(1);
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        let no_round: u32 = DWMWCP_DONOTROUND.0 as u32;
+        let nc_disabled: u32 = DWMNCRP_DISABLED.0 as u32;
+        // 僅 show 視窗具備 DirectComposition 視覺樹，避免對無渲染內容的 input 2-3px 底緣感應帶啟用 HostBackdrop 導致 Win11 DWM 畫出白線
+        let _ = DwmSetWindowAttribute(show, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(input, DWMWA_NCRENDERING_POLICY, &nc_disabled as *const _ as _, 4);
         for h in [show, input] {
             // They cover the whole screen, but are not a program in full screen. Without this mark Windows takes them for one,
             // turns on "do not disturb" by itself, and notifications arrive without a sound.
             let _ = SetPropW(h, w!("NonRudeHWND"), Some(HANDLE(1 as _)));
-            let on = BOOL(1);
-            use windows::Win32::Graphics::Dwm::*;
-            let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
+            // 關閉 Win11 DWM 預設邊框與圓角，避免隱藏後底緣感應帶或覆蓋層邊緣滲出 1px 白線
+            let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &no_border as *const _ as _, 4);
+            let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &no_round as *const _ as _, 4);
             // Neither shows up in Win+Tab, and "show desktop" leaves them alone.
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         }

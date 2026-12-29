@@ -2,6 +2,7 @@
 //! 嚴守「按需啟停」原則：關閉時零背景執行緒、零開啟網路連接埠。
 
 pub mod clipboard_media;
+pub mod image_convert;
 pub mod localsend;
 pub mod qrcode;
 pub mod webdrop;
@@ -10,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 pub use clipboard_media::{
     dib_to_rgba, encode_rgba_to_png, read_clipboard_image_png, read_clipboard_text,
+};
+pub use image_convert::{
+    convert_image_to_jpg, is_heic_file, maybe_convert_incoming_heic_to_jpg,
 };
 pub use localsend::{
     LanPeer, LanReceivedItem, LocalSendService, PendingTransferRequest, LOCALSEND_DEFAULT_PORT,
@@ -34,6 +38,8 @@ pub struct TransferConfig {
     pub localsend_port: u16,
     /// 是否自動接受 LocalSend 傳入檔案（預設 false，交由待確認佇列讓使用者同意）
     pub localsend_auto_accept: bool,
+    /// 收到手機 .heic / .heif 照片時是否自動轉成通用 .jpg（預設 true）
+    pub convert_heic_to_jpg: bool,
 }
 
 impl Default for TransferConfig {
@@ -47,6 +53,7 @@ impl Default for TransferConfig {
             webdrop_port: DEFAULT_WEBDROP_PORT,
             localsend_port: LOCALSEND_DEFAULT_PORT,
             localsend_auto_accept: false,
+            convert_heic_to_jpg: true,
         }
     }
 }
@@ -108,6 +115,7 @@ impl TransferManager {
             self.config.receive_dir.clone(),
             Vec::new(),
         )?;
+        wd.set_convert_heic_to_jpg(self.config.convert_heic_to_jpg);
 
         // LocalSend 啟動失敗不阻斷 Web Drop，僅記錄並降級運作
         let ls = LocalSendService::start(
@@ -118,6 +126,9 @@ impl TransferManager {
             true,
         )
         .ok();
+        if let Some(ref ls) = ls {
+            ls.set_convert_heic_to_jpg(self.config.convert_heic_to_jpg);
+        }
 
         self.webdrop = Some(wd);
         self.localsend = ls;
@@ -134,13 +145,15 @@ impl TransferManager {
         }
     }
 
-    /// 更新設定（如收檔資料夾與裝置顯示名稱）
+    /// 更新設定（如收檔資料夾、裝置顯示名稱與 HEIC 自動轉 JPG 選項）
     pub fn update_config(&mut self, config: TransferConfig) {
         if let Some(ref wd) = self.webdrop {
             wd.set_receive_dir(config.receive_dir.clone());
+            wd.set_convert_heic_to_jpg(config.convert_heic_to_jpg);
         }
         if let Some(ref ls) = self.localsend {
             ls.set_receive_dir(config.receive_dir.clone());
+            ls.set_convert_heic_to_jpg(config.convert_heic_to_jpg);
         }
         self.config = config;
     }

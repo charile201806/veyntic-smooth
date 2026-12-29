@@ -851,7 +851,7 @@ fn veyntic(l: &mut List) {
     let ext = &st.ext;
 
     l.section("工作列覆蓋例外軟體");
-    l.note("預設覆蓋在視窗上方；當下方名單內的軟體於某螢幕最大化或與工作列重疊時，僅對該螢幕自動退讓。");
+    l.note("預設覆蓋在視窗上方；當下方名單內的軟體為前景視窗且最大化或與工作列重疊時，僅對該螢幕自動退讓，切換到其他視窗即自動恢復。");
     l.choose(
         "命中例外時的退讓方式",
         "預設滑出底緣隱藏（保留 3px 靠底觸發帶），或選配退至該視窗後方",
@@ -920,6 +920,12 @@ fn veyntic(l: &mut List) {
         "手機與 LocalSend 裝置看到的電腦名稱（按 Enter 儲存）",
         Field::TransferAlias,
         "Veyntic PC",
+    );
+    l.switch(
+        "收到 HEIC 照片自動轉為 JPG",
+        "手機透過 LocalSend 或掃碼快傳送來的 .heic / .heif 照片自動轉成通用 .jpg（保留正確直橫方向）",
+        ext.transfer_convert_heic_to_jpg,
+        Act::Ext(ExtAct::ToggleTransferHeicToJpg),
     );
 
     l.section("即時字幕（Gemini Live）");

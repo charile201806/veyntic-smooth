@@ -269,6 +269,7 @@ pub enum ExtAct {
     TogglePillLockHeight,
     // v3.7.0 新增動作
     ToggleTransferTextBox,
+    ToggleTransferHeicToJpg,
     ShareTransferFile,
     ShareTransferPhoto,
     ShareClipboardContent,
@@ -294,6 +295,7 @@ pub struct ExtState {
     pub transfer_text_open: bool,
     pub transfer_receive_dir: String,
     pub transfer_alias: String,
+    pub transfer_convert_heic_to_jpg: bool,
     pub transfer_status: String,
     pub pending_incoming: Option<IncomingTransferUi>,
     // 智慧省電
@@ -347,6 +349,7 @@ impl Default for ExtState {
             transfer_text_open: false,
             transfer_receive_dir: String::new(),
             transfer_alias: "Veyntic PC".into(),
+            transfer_convert_heic_to_jpg: true,
             transfer_status: "未啟動（待機零耗能）".into(),
             pending_incoming: None,
             power_auto_enabled: false,
