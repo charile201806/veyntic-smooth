@@ -1,4 +1,4 @@
-# Veyntic v3.7.0 發行說明（草稿）
+# Veyntic v3.7.0 發行說明
 
 **版本**：`v3.7.0`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
@@ -26,6 +26,10 @@
    - 雙軌按需啟停：相容既有瀏覽器擴充（`127.0.0.1:47391`）推送，或免外掛自動透過公開 **LRCLIB API** 查詢同步 LRC 歌詞，於底部媒體膠囊副標行（鎖高不變大）與主面板媒體卡即時同步顯示。
 7. **真正的液態玻璃（Liquid Glass）外觀**
    - 啟用 `Backdrop::Live` 即時背景模糊與色彩鮮活度增強，大幅降低遮蔽型霧白底色不透明度，並繪製雙角度菲涅耳高光邊框（Specular Fresnel Rim）與頂部微折射光帶，套用於工作列島嶼與主面板卡片。
+8. **體驗與穩定度修復**
+   - **消除螢幕底部白線**：移除底緣 `input` 感應帶視窗多餘的 HostBackdrop 與 DWM 邊框繪製，並於隱藏 Windows 11 原生工作列時同步套用 DWM 去邊框／隱形（退出時完整還原）。
+   - **快傳 HEIC 自動轉 JPG**：LocalSend 與掃碼快傳收到手機 `.heic` / `.heif` 照片時，自動以 Windows WIC 依 EXIF 方向轉成通用 `.jpg`（品質 92%，可於設定頁開關，轉換失敗時保留原檔）。
+   - **例外隱藏工作列切換視窗即恢復**：修正設定特定軟體（如 Antigravity）隱藏工作列後，未最小化即無法於切換至其他視窗或桌面時滑回的問題。
 
 ---
 
@@ -33,6 +37,6 @@
 
 | 檔案名稱 | 大小 | SHA-256 |
 | :--- | :--- | :--- |
-| `Veyntic-win-v3.7.0-rust-x64.zip` | `2,440,753 bytes`（2.33 MB） | `62979b1fa5d00cea9084d5c3f7ebc1485eeca567ef3eb24db7912e8ba5179fa4` |
+| `Veyntic-win-v3.7.0-rust-x64.zip` | `2,446,316 bytes`（2.33 MB） | `9d06eb7b4892f49596f5e2179697fe8b1e85f9f66ce911982a33019b221dd19c` |
 
 壓縮包內含：`Veyntic.exe`、`veyntic-guard.exe`、`LICENSE`（GNU GPLv3）、`NOTICE`。
