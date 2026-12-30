@@ -1,11 +1,22 @@
-# Veyntic v3.8.0 穩定大修版發行說明
+# Veyntic v3.8.1 發行說明
 
-**版本**：`v3.8.0`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
+**版本**：`v3.8.1`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
 
 ---
 
-## v3.8.0 全專案深度稽核 P0／P1／P2 Bug 全面清零
+## v3.8.1 跨裝置快傳（電腦 → 手機）全面升級
+
+1. **修復電腦透過 LocalSend 傳送檔案／文字給手機失敗**
+   - 官方 iOS／Android LocalSend 採用未帶 Server Authentication EKU 的自簽憑證，先前 WinHTTP 漏加 `SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE` 導致 Schannel 拒絕連線（Error `12179`）。
+   - 現已補齊完整自簽憑證旗標、明確啟用 TLS 1.2／1.3、將等待手機按接受的逾時拉長至 90 秒，並於錯誤提示顯示具體 WinHTTP／HTTP 狀態碼。
+2. **全新「先選內容、再選裝置」直覺兩步驟快傳流程**
+   - 點擊 **`[傳檔案]`**、**`[傳照片]`**、**`[傳文字]`**（輸入後按 Enter／就緒）或 **`[貼上剪貼簿]`** 後，項目會自動暫存至卡片內的 **「待傳送」預覽列**（同時加入手機掃碼 Web Drop 清單），並自動展開下方線上 LocalSend 裝置清單。
+   - 接著直接點擊目標手機／電腦旁的 **`[傳送]`** 按鈕，就能立刻把選好的檔案、照片、截圖或文字直傳至該裝置（也可連續傳給多台裝置，用完點「清除」即可）。
+
+## 完整包含 v3.8.0 穩定大修版所有修復
+
+- 全專案 P0／P1／P2 25 項深度稽核 Bug 全面清零。
 
 ### 1. 致命死鎖與 UI 凍結全面根治（P0）
 - **跨裝置快傳無鎖傳送**：LocalSend 傳檔／傳文字改於釋放 `TransferManager` 外層鎖後在背景透過 `Arc<LocalSendService>` 串流傳輸，徹底消除傳檔時工作列凍結。

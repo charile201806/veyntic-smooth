@@ -17,6 +17,9 @@ pub fn height(st: &State) -> f32 {
     if e.transfer_text_open {
         c1 += 42.0;
     }
+    if e.staged_transfer.is_some() {
+        c1 += 40.0;
+    }
     if e.transfer_running && e.transfer_qr_open && e.transfer_qr.is_some() {
         c1 += 176.0;
     }
@@ -64,6 +67,7 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
     let peer_rows = if show_peers { e.transfer_peers.len().clamp(1, 4) } else { 0 };
     let card_h = 144.0
         + if e.transfer_text_open { 42.0 } else { 0.0 }
+        + if e.staged_transfer.is_some() { 40.0 } else { 0.0 }
         + if show_qr { 176.0 } else { 0.0 }
         + if show_peers { 10.0 + peer_rows as f32 * 34.0 } else { 0.0 }
         + if e.pending_incoming.is_some() { 44.0 } else { 0.0 };
@@ -113,7 +117,7 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
 
     // 第三列：LocalSend 區網裝置
     let mut row2 = r.cut_top(26.0);
-    let peer_btn = if e.transfer_peers_open { "收起裝置" } else { "傳送檔案" };
+    let peer_btn = if e.transfer_peers_open { "收起裝置" } else { "選擇裝置" };
     ui.button(
         row2.cut_right(74.0),
         None,
@@ -130,7 +134,7 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
     ui.text(&peer_info, row2, 11.5, 400, c.dim);
     r.cut_top(6.0);
 
-    // 第四列：三合一快速分享按鈕（傳檔案／傳照片／傳文字／貼上剪貼簿，與上方兩列完全等高 26px）
+    // 第四列：三合一快速分享按鈕（先選內容、再選目標裝置；與上方兩列完全等高 26px）
     let share_row = r.cut_top(26.0);
     let cols = share_row.columns(4, 5.0);
     ui.button(cols[0], None, "傳檔案", Kind::Normal, Act::Ext(ExtAct::ShareTransferFile));
@@ -148,9 +152,45 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
     if e.transfer_text_open {
         r.cut_top(8.0);
         let mut tr_row = r.cut_top(34.0);
-        ui.button(tr_row.cut_right(54.0), None, "送出", Kind::Primary, Act::Submit(Field::TransferText));
+        ui.button(tr_row.cut_right(54.0), None, "就緒", Kind::Primary, Act::Submit(Field::TransferText));
         tr_row.cut_right(5.0);
-        ui.field(tr_row, Field::TransferText, "輸入文字或網址（Enter 加入掃碼，或點下方裝置「傳文字」）", None, 12.0);
+        ui.field(tr_row, Field::TransferText, "先輸入要傳送的文字或網址（Enter 就緒後再選裝置）", None, 12.0);
+    }
+
+    // 待傳送項目預覽列（先選好檔案／照片／文字後，直接點下方裝置即可傳送）
+    if let Some(staged) = &e.staged_transfer {
+        r.cut_top(8.0);
+        let box_r = r.cut_top(32.0);
+        ui.p.fill(box_r, 9.0, c.well);
+        let mut inner = box_r.inset(8.0, 0.0);
+        ui.button(
+            inner.cut_right(48.0).center(48.0, 22.0),
+            None,
+            "清除",
+            Kind::Normal,
+            Act::Ext(ExtAct::ClearStagedTransfer),
+        );
+        inner.cut_right(6.0);
+        let preview = match staged {
+            StagedTransferUi::File { label, is_photo, .. } => {
+                if *is_photo {
+                    format!("待傳送照片：{label}")
+                } else {
+                    format!("待傳送檔案：{label}")
+                }
+            }
+            StagedTransferUi::ClipboardImage { label, .. } => format!("待傳送截圖：{label}"),
+            StagedTransferUi::Text(txt) => {
+                let single = txt.replace(['\r', '\n'], " ");
+                let short: String = single.chars().take(28).collect();
+                if single.chars().count() > 28 {
+                    format!("待傳送文字：{short}…")
+                } else {
+                    format!("待傳送文字：{short}")
+                }
+            }
+        };
+        ui.text(&preview, inner, 12.0, 600, c.accent);
     }
 
     // 原地展開 QR Code 點陣（純 Rust 本機產生，高對比白底黑格）
@@ -173,28 +213,45 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
         if e.transfer_peers.is_empty() {
             let empty_row = r.cut_top(30.0);
             ui.p.fill(empty_row, 9.0, c.well);
-            ui.center("尚未偵測到區網裝置（請確認手機與電腦在同一個 Wi-Fi）", empty_row, 11.5, 400, c.faint);
+            let msg = if e.staged_transfer.is_some() {
+                "尚未偵測到手機 LocalSend（請在手機開啟 App，或點上方「顯示QR」掃碼接收）"
+            } else {
+                "尚未偵測到區網裝置（請確認手機已開啟 LocalSend 並連上同一個 Wi-Fi）"
+            };
+            ui.center(msg, empty_row, 11.2, 400, c.faint);
         } else {
+            let has_staged = e.staged_transfer.is_some();
             for peer in e.transfer_peers.iter().take(4) {
                 let pr = r.cut_top(32.0).inset(0.0, 2.0);
                 ui.p.fill(pr, 9.0, c.well);
                 let mut inner = pr.inset(8.0, 0.0);
-                ui.button(
-                    inner.cut_right(54.0).center(54.0, 22.0),
-                    None,
-                    "傳檔案",
-                    Kind::Primary,
-                    Act::Ext(ExtAct::SendFileToPeer(peer.id.clone())),
-                );
-                inner.cut_right(4.0);
-                ui.button(
-                    inner.cut_right(54.0).center(54.0, 22.0),
-                    None,
-                    "傳文字",
-                    Kind::Normal,
-                    Act::Ext(ExtAct::SendTextToPeer(peer.id.clone())),
-                );
-                inner.cut_right(6.0);
+                if has_staged {
+                    ui.button(
+                        inner.cut_right(66.0).center(66.0, 22.0),
+                        None,
+                        "傳送給它",
+                        Kind::Primary,
+                        Act::Ext(ExtAct::SendStagedToPeer(peer.id.clone())),
+                    );
+                    inner.cut_right(6.0);
+                } else {
+                    ui.button(
+                        inner.cut_right(54.0).center(54.0, 22.0),
+                        None,
+                        "傳檔案",
+                        Kind::Primary,
+                        Act::Ext(ExtAct::SendFileToPeer(peer.id.clone())),
+                    );
+                    inner.cut_right(4.0);
+                    ui.button(
+                        inner.cut_right(54.0).center(54.0, 22.0),
+                        None,
+                        "傳文字",
+                        Kind::Normal,
+                        Act::Ext(ExtAct::SendTextToPeer(peer.id.clone())),
+                    );
+                    inner.cut_right(6.0);
+                }
                 let label = format!("{} ({})", peer.alias, peer.ip);
                 ui.text(&label, inner, 12.0, 400, c.text);
                 r.cut_top(2.0);

@@ -376,7 +376,13 @@ impl LocalSendService {
             return Err(format!("對方裝置「{}」已拒絕接收。", peer.alias));
         }
         if !(200..300).contains(&status) {
-            return Err(format!("LocalSend 準備傳檔失敗（HTTP {}）。", status));
+            let detail = body.trim();
+            return if detail.is_empty() {
+                Err(format!("LocalSend 準備傳檔失敗（HTTP {}）。", status))
+            } else {
+                let short: String = detail.chars().take(80).collect();
+                Err(format!("LocalSend 準備傳檔失敗（HTTP {}：{}）。", status, short))
+            };
         }
 
         let reply: Value =
@@ -459,7 +465,13 @@ impl LocalSendService {
             return Err(format!("對方裝置「{}」已拒絕接收。", peer.alias));
         }
         if !(200..300).contains(&status) {
-            return Err(format!("LocalSend 文字傳送失敗（HTTP {}）。", status));
+            let detail = body.trim();
+            return if detail.is_empty() {
+                Err(format!("LocalSend 文字傳送失敗（HTTP {}）。", status))
+            } else {
+                let short: String = detail.chars().take(80).collect();
+                Err(format!("LocalSend 文字傳送失敗（HTTP {}：{}）。", status, short))
+            };
         }
 
         if let Ok(reply) = serde_json::from_str::<Value>(&body) {
@@ -1381,13 +1393,16 @@ fn send_http_file_stream(
     file_path: &Path,
 ) -> Result<(u16, String), String> {
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
         WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
         WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWriteData,
         SECURITY_FLAG_IGNORE_CERT_CN_INVALID, SECURITY_FLAG_IGNORE_CERT_DATE_INVALID,
-        SECURITY_FLAG_IGNORE_UNKNOWN_CA, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_SECURITY_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
+        SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE, SECURITY_FLAG_IGNORE_UNKNOWN_CA,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+        WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_OPTION_SECURITY_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
         WINHTTP_QUERY_STATUS_CODE,
     };
 
@@ -1406,7 +1421,7 @@ fn send_http_file_stream(
     let total_len = file_len as u32;
 
     let is_https = scheme.eq_ignore_ascii_case("https");
-    let ua = to_wide("Veyntic/3.6.0");
+    let ua = to_wide("Veyntic/3.8.1");
     let w_host = to_wide(host);
     let w_method = to_wide("POST");
     let w_path = to_wide(path);
@@ -1424,7 +1439,16 @@ fn send_http_file_stream(
         if session.is_null() {
             return Err("無法建立 WinHTTP 工作階段".to_string());
         }
-        let _ = WinHttpSetTimeouts(session, 5000, 5000, 30000, 60000);
+        let _ = WinHttpSetTimeouts(session, 5000, 8000, 60000, 90000);
+        if is_https {
+            let tls_protos: u32 =
+                WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            let _ = WinHttpSetOption(
+                Some(session),
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                Some(&tls_protos.to_ne_bytes()),
+            );
+        }
 
         let connect = WinHttpConnect(session, PCWSTR(w_host.as_ptr()), port, 0);
         if connect.is_null() {
@@ -1453,9 +1477,11 @@ fn send_http_file_stream(
         }
 
         if is_https {
+            // 完整忽略 LocalSend 自簽憑證所有檢查（含 EKU WRONG_USAGE，避免 iOS/Android 自簽憑證被 Windows Schannel 拒絕）
             let sec_flags: u32 = SECURITY_FLAG_IGNORE_UNKNOWN_CA
                 | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
-                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
+                | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
             let _ = WinHttpSetOption(
                 Some(req),
                 WINHTTP_OPTION_SECURITY_FLAGS,
@@ -1473,10 +1499,11 @@ fn send_http_file_stream(
         )
         .is_err()
         {
+            let err_code = GetLastError().0;
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(connect);
             let _ = WinHttpCloseHandle(session);
-            return Err(format!("傳送請求至 {}:{} 失敗", host, port));
+            return Err(format!("傳送請求至 {}:{} 失敗（WinHTTP {}）", host, port, err_code));
         }
 
         let mut remaining = file_len;
@@ -1577,18 +1604,21 @@ fn send_http_request(
     body: &[u8],
 ) -> Result<(u16, String), String> {
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::GetLastError;
     use windows::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
         WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
         WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
         SECURITY_FLAG_IGNORE_CERT_CN_INVALID, SECURITY_FLAG_IGNORE_CERT_DATE_INVALID,
-        SECURITY_FLAG_IGNORE_UNKNOWN_CA, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_SECURITY_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
+        SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE, SECURITY_FLAG_IGNORE_UNKNOWN_CA,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+        WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_OPTION_SECURITY_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
         WINHTTP_QUERY_STATUS_CODE,
     };
 
     let is_https = scheme.eq_ignore_ascii_case("https");
-    let ua = to_wide("Veyntic/3.6.0");
+    let ua = to_wide("Veyntic/3.8.1");
     let w_host = to_wide(host);
     let w_method = to_wide(method);
     let w_path = to_wide(path);
@@ -1606,7 +1636,17 @@ fn send_http_request(
         if session.is_null() {
             return Err("無法建立 WinHTTP 工作階段".to_string());
         }
-        let _ = WinHttpSetTimeouts(session, 5000, 5000, 30000, 60000);
+        // 等待手機端點按「接受」最多給足 90 秒
+        let _ = WinHttpSetTimeouts(session, 5000, 8000, 30000, 90000);
+        if is_https {
+            let tls_protos: u32 =
+                WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+            let _ = WinHttpSetOption(
+                Some(session),
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                Some(&tls_protos.to_ne_bytes()),
+            );
+        }
 
         let connect = WinHttpConnect(session, PCWSTR(w_host.as_ptr()), port, 0);
         if connect.is_null() {
@@ -1635,9 +1675,11 @@ fn send_http_request(
         }
 
         if is_https {
+            // 完整忽略 LocalSend 自簽憑證所有檢查（含 EKU WRONG_USAGE，避免 iOS/Android 自簽憑證被 Windows Schannel 拒絕）
             let sec_flags: u32 = SECURITY_FLAG_IGNORE_UNKNOWN_CA
                 | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
-                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID
+                | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
             let _ = WinHttpSetOption(
                 Some(req),
                 WINHTTP_OPTION_SECURITY_FLAGS,
@@ -1654,10 +1696,11 @@ fn send_http_request(
             0,
         );
         if send_ok.is_err() || WinHttpReceiveResponse(req, std::ptr::null_mut()).is_err() {
+            let err_code = GetLastError().0;
             let _ = WinHttpCloseHandle(req);
             let _ = WinHttpCloseHandle(connect);
             let _ = WinHttpCloseHandle(session);
-            return Err(format!("傳送請求至 {}:{} 失敗", host, port));
+            return Err(format!("傳送請求至 {}:{} 失敗（WinHTTP {}）", host, port, err_code));
         }
 
         let mut status_code: u32 = 0;

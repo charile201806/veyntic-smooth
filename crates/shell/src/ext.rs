@@ -507,6 +507,13 @@ impl App {
         });
     }
 
+    /// 清除目前「待傳送」暫存內容（若是剪貼簿截圖暫存檔則順手清理）。
+    fn clear_staged_transfer(&mut self) {
+        if let Some(StagedTransferUi::ClipboardImage { temp_path, .. }) = self.st.ext.staged_transfer.take() {
+            let _ = std::fs::remove_file(temp_path);
+        }
+    }
+
     /// 處理背景檔案／資料夾選取對話框回傳結果。
     pub fn on_ext_path_picked(&mut self, kind: ExtPickKind, picked: Option<PathBuf>) {
         let Some(path) = picked else {
@@ -527,30 +534,41 @@ impl App {
             ExtPickKind::SendFileToPeer(peer_id) => {
                 self.dispatch_localsend_file(peer_id, path);
             }
-            ExtPickKind::ShareTransferFile => {
+            ExtPickKind::ShareTransferFile | ExtPickKind::ShareTransferPhoto => {
+                let is_photo = matches!(kind, ExtPickKind::ShareTransferPhoto);
                 if !self.st.ext.transfer_running {
                     self.handle_ext_act(ExtAct::ToggleTransfer);
                 }
-                let res = self.ext_rt.transfer.lock().ok().map(|t| t.add_web_share_file(&path));
+                let res = self.ext_rt.transfer.lock().ok().map(|t| {
+                    if is_photo {
+                        t.share_photo_file(&path, None).map(|_| ())
+                    } else {
+                        t.add_web_share_file(&path).map(|_| ())
+                    }
+                });
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                self.clear_staged_transfer();
+                self.st.ext.staged_transfer = Some(StagedTransferUi::File {
+                    path: path.to_string_lossy().into_owned(),
+                    label: label.clone(),
+                    is_photo,
+                });
+                self.st.ext.transfer_peers_open = true;
+                // 若區網已有在線裝置，自動收起 QR 讓目標裝置清單一眼可見
+                if !self.st.ext.transfer_peers.is_empty() {
+                    self.st.ext.transfer_qr_open = false;
+                }
                 match res {
-                    Some(Ok(item)) => self.say("已加入快傳分享", &item.title),
-                    Some(Err(e)) => self.say("加入快傳失敗", &e),
+                    Some(Ok(())) => self.say("已選好待傳送項目", &format!("「{label}」已就緒，請點選下方裝置傳送")),
+                    Some(Err(e)) => self.say("跨裝置快傳", &e),
                     None => {}
                 }
-                self.st.ext.transfer_qr_open = true;
-                self.dirty |= topic::VIEW;
-            }
-            ExtPickKind::ShareTransferPhoto => {
-                if !self.st.ext.transfer_running {
-                    self.handle_ext_act(ExtAct::ToggleTransfer);
-                }
-                let res = self.ext_rt.transfer.lock().ok().map(|t| t.share_photo_file(&path, None));
-                match res {
-                    Some(Ok(msg)) => self.say("已分享照片至手機", &msg),
-                    Some(Err(e)) => self.say("分享照片失敗", &e),
-                    None => {}
-                }
-                self.st.ext.transfer_qr_open = true;
+                // 選完檔案後自動帶回主面板「工具」分頁，方便直接點選目標手機傳送
+                self.st.tab = Tab::Tools;
+                self.open(What::Home, None, None);
                 self.dirty |= topic::VIEW;
             }
         }
@@ -620,6 +638,7 @@ impl App {
                     self.st.ext.transfer_peers_open = false;
                     self.st.ext.transfer_qr = None;
                     self.st.ext.transfer_peers.clear();
+                    self.clear_staged_transfer();
                     self.st.ext.pending_incoming = None;
                     self.st.ext.transfer_status = "未啟動（待機零耗能）".into();
                 } else {
@@ -990,24 +1009,70 @@ impl App {
                 if !self.st.ext.transfer_running {
                     self.handle_ext_act(ExtAct::ToggleTransfer);
                 }
-                // 優先分享剪貼簿圖片（如螢幕截圖），若無圖片則分享剪貼簿文字
-                let img_res = self.ext_rt.transfer.lock().ok().map(|t| t.share_clipboard_image(None));
-                if let Some(Ok(msg)) = img_res {
-                    self.say("已分享剪貼簿圖片", &msg);
-                    self.st.ext.transfer_qr_open = true;
-                    self.dirty |= topic::VIEW;
-                    return;
-                }
-                let txt_res = self.ext_rt.transfer.lock().ok().map(|t| t.share_clipboard_text(None));
-                match txt_res {
-                    Some(Ok(msg)) => {
-                        self.say("已分享剪貼簿文字", &msg);
-                        self.st.ext.transfer_qr_open = true;
+                // 優先讀取剪貼簿圖片（如螢幕截圖）暫存為待傳送檔案並加入 Web Drop；若無圖片則讀取剪貼簿文字
+                if let Ok(png_bytes) = veyntic_ext::transfer::read_clipboard_image_png() {
+                    let seq = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let temp_path = std::env::temp_dir().join(format!("veyntic_staged_clip_{}_{}.png", std::process::id(), seq));
+                    if std::fs::write(&temp_path, &png_bytes).is_ok() {
+                        if let Ok(t) = self.ext_rt.transfer.lock() {
+                            let _ = t.share_photo_file(&temp_path, None);
+                        }
+                        self.clear_staged_transfer();
+                        self.st.ext.staged_transfer = Some(StagedTransferUi::ClipboardImage {
+                            temp_path: temp_path.to_string_lossy().into_owned(),
+                            label: "剪貼簿截圖.png".into(),
+                        });
+                        self.st.ext.transfer_peers_open = true;
+                        if !self.st.ext.transfer_peers.is_empty() {
+                            self.st.ext.transfer_qr_open = false;
+                        }
+                        self.say("剪貼簿截圖已就緒", "請點選下方目標裝置傳送（手機掃碼亦可下載）");
                         self.dirty |= topic::VIEW;
+                        return;
                     }
-                    Some(Err(e)) => self.say("跨裝置快傳", &e),
-                    None => {}
                 }
+                let clip_text = clipboard::read_text(self.link_host())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(txt) = clip_text {
+                    if let Ok(t) = self.ext_rt.transfer.lock() {
+                        let _ = t.share_text(&txt, None);
+                    }
+                    self.clear_staged_transfer();
+                    self.st.ext.staged_transfer = Some(StagedTransferUi::Text(txt));
+                    self.st.ext.transfer_peers_open = true;
+                    if !self.st.ext.transfer_peers.is_empty() {
+                        self.st.ext.transfer_qr_open = false;
+                    }
+                    self.say("剪貼簿文字已就緒", "請點選下方目標裝置傳送（手機掃碼亦可複製）");
+                    self.dirty |= topic::VIEW;
+                } else {
+                    self.say("跨裝置快傳", "剪貼簿目前沒有可分享的圖片或文字。");
+                }
+            }
+            ExtAct::SendStagedToPeer(peer_id) => {
+                let Some(staged) = self.st.ext.staged_transfer.clone() else {
+                    self.say("跨裝置快傳", "請先選取要傳送的檔案、照片或輸入文字。");
+                    return;
+                };
+                match staged {
+                    StagedTransferUi::File { path, .. } => {
+                        self.dispatch_localsend_file(peer_id, PathBuf::from(path));
+                    }
+                    StagedTransferUi::ClipboardImage { temp_path, .. } => {
+                        self.dispatch_localsend_file(peer_id, PathBuf::from(temp_path));
+                    }
+                    StagedTransferUi::Text(text) => {
+                        self.dispatch_localsend_text(peer_id, text);
+                    }
+                }
+            }
+            ExtAct::ClearStagedTransfer => {
+                self.clear_staged_transfer();
+                self.dirty |= topic::VIEW;
             }
             ExtAct::ToggleSuppressNativeToast => {
                 let next = !self.st.ext.suppress_windows_toast_banners;
@@ -1141,12 +1206,15 @@ impl App {
                         self.handle_ext_act(ExtAct::ToggleTransfer);
                     }
                     let res = self.ext_rt.transfer.lock().ok().map(|t| t.share_text(&text, None));
+                    self.clear_staged_transfer();
+                    self.st.ext.staged_transfer = Some(StagedTransferUi::Text(text));
+                    self.st.ext.transfer_text_open = false;
+                    self.st.ext.transfer_peers_open = true;
+                    if !self.st.ext.transfer_peers.is_empty() {
+                        self.st.ext.transfer_qr_open = false;
+                    }
                     match res {
-                        Some(Ok(msg)) => {
-                            self.st.ext.transfer_text_open = false;
-                            self.st.ext.transfer_qr_open = true;
-                            self.say("已分享文字至手機", &msg);
-                        }
+                        Some(Ok(_)) => self.say("文字已就緒", "請點選下方目標裝置傳送（手機掃碼亦可複製）"),
                         Some(Err(e)) => self.say("分享文字失敗", &e),
                         None => {}
                     }

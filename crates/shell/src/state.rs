@@ -227,6 +227,17 @@ pub struct TransferPeerUi {
     pub port: u16,
 }
 
+/// 跨裝置快傳「先選內容、再選裝置」的待傳送項目。
+#[derive(Clone, Debug, PartialEq)]
+pub enum StagedTransferUi {
+    /// 已選取的本機檔案或照片
+    File { path: String, label: String, is_photo: bool },
+    /// 已輸入或從剪貼簿讀取的文字／網址
+    Text(String),
+    /// 已從剪貼簿擷取的 PNG 截圖暫存檔
+    ClipboardImage { temp_path: String, label: String },
+}
+
 /// 待確認的 LocalSend 收檔請求。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IncomingTransferUi {
@@ -279,6 +290,9 @@ pub enum ExtAct {
     ToggleAntigravityQuota,
     CalibrateAntigravity(u32),
     OpenAntigravityQuotaFile,
+    // v3.8.1 兩步驟快傳（先選內容、再選裝置）
+    SendStagedToPeer(String),
+    ClearStagedTransfer,
 }
 
 /// Veyntic 擴充功能的介面狀態快照。
@@ -298,6 +312,7 @@ pub struct ExtState {
     pub transfer_alias: String,
     pub transfer_convert_heic_to_jpg: bool,
     pub transfer_status: String,
+    pub staged_transfer: Option<StagedTransferUi>,
     pub pending_incoming: Option<IncomingTransferUi>,
     // 智慧省電
     pub power_auto_enabled: bool,
@@ -352,6 +367,7 @@ impl Default for ExtState {
             transfer_alias: veyntic_ext::transfer::default_device_name(),
             transfer_convert_heic_to_jpg: true,
             transfer_status: "未啟動（待機零耗能）".into(),
+            staged_transfer: None,
             pending_incoming: None,
             power_auto_enabled: false,
             power_epp_mode: EppPreset::Balanced,
