@@ -788,6 +788,9 @@ fn handle_tcp_client(
         .get("content-length")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let query = parse_simple_query(raw_query);
 
     if method == "GET" && (path == "/api/localsend/v2/info" || path == "/api/localsend/v1/info") {
@@ -830,7 +833,7 @@ fn handle_tcp_client(
     }
 
     if method == "POST" && path == "/api/localsend/v2/upload" {
-        return handle_upload(&mut stream, &query, leftover, content_len, shared);
+        return handle_upload(&mut stream, &query, leftover, content_len, is_chunked, shared);
     }
 
     if method == "POST" && path == "/api/localsend/v2/cancel" {
@@ -844,6 +847,15 @@ fn handle_tcp_client(
     }
 
     write_http_json(&mut stream, "404 Not Found", r#"{"message":"Not Found"}"#)
+}
+
+/// 判斷 LocalSend 傳入項目是否為純文字訊息（相容 text/plain、text/plain; charset=utf-8、text、txt 與附 preview 的 .txt）
+fn is_localsend_text_type(file_type: &str, file_name: &str, has_preview: bool) -> bool {
+    let ft = file_type.trim().to_ascii_lowercase();
+    if ft == "text" || ft == "txt" || ft == "text/plain" || ft.starts_with("text/plain;") {
+        return true;
+    }
+    has_preview && file_name.trim().to_ascii_lowercase().ends_with(".txt")
 }
 
 fn handle_prepare_upload(
@@ -917,7 +929,16 @@ fn handle_prepare_upload(
     } else {
         let req_id = random_token();
         let summary = if descriptors.len() == 1 {
-            descriptors[0].file_name.clone()
+            let d = &descriptors[0];
+            if is_localsend_text_type(&d.file_type, &d.file_name, d.preview.is_some()) {
+                if let Some(ref p) = d.preview {
+                    format!("文字：{}", p.trim().chars().take(40).collect::<String>())
+                } else {
+                    d.file_name.clone()
+                }
+            } else {
+                d.file_name.clone()
+            }
         } else {
             format!("{} 等共 {} 個項目", descriptors[0].file_name, descriptors.len())
         };
@@ -967,18 +988,21 @@ fn handle_prepare_upload(
         return write_http_json(stream, "403 Forbidden", r#"{"message":"Rejected"}"#);
     }
 
-    // 短純文字特例：preview 即完整內容，直接收下回 204（相容 text/plain 與 text）
+    // 短純文字特例：preview 即完整內容，直接收下回 204（相容 text/plain、text/plain; charset=utf-8、text、txt）
     if descriptors.len() == 1
-        && (descriptors[0].file_type.eq_ignore_ascii_case("text/plain")
-            || descriptors[0].file_type.eq_ignore_ascii_case("text"))
+        && is_localsend_text_type(
+            &descriptors[0].file_type,
+            &descriptors[0].file_name,
+            descriptors[0].preview.is_some(),
+        )
     {
         if let Some(ref preview) = descriptors[0].preview {
-            if preview.len() as u64 == descriptors[0].size {
+            if preview.len() as u64 == descriptors[0].size || descriptors[0].size == 0 {
                 if let Ok(mut guard) = shared.lock() {
                     let item = LanReceivedItem {
                         sender: sender_alias,
                         kind: "text".to_string(),
-                        summary: preview.chars().take(60).collect(),
+                        summary: preview.trim().chars().take(60).collect(),
                         saved_path: None,
                         text_content: Some(preview.clone()),
                     };
@@ -1020,11 +1044,77 @@ fn handle_prepare_upload(
     write_http_json(stream, "200 OK", &resp)
 }
 
+/// 解碼 HTTP/1.1 `Transfer-Encoding: chunked` 串流並寫入目標（相容官方 iOS／Android LocalSend 分塊上傳）。
+fn decode_chunked_to_writer<R: Read, W: Write>(
+    stream: &mut R,
+    leftover: &[u8],
+    writer: &mut W,
+) -> std::io::Result<u64> {
+    let mut buf: Vec<u8> = leftover.to_vec();
+    let mut tmp = [0u8; 65536];
+    let mut total = 0u64;
+
+    let read_more = |stream: &mut R, buf: &mut Vec<u8>, tmp: &mut [u8; 65536]| -> std::io::Result<bool> {
+        let n = stream.read(tmp)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        Ok(true)
+    };
+
+    loop {
+        // 尋找區塊大小行結尾 \r\n
+        let line_end = loop {
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                break pos;
+            }
+            if buf.len() > 8192 || !read_more(stream, &mut buf, &mut tmp)? {
+                return Ok(total);
+            }
+        };
+        let size_line = String::from_utf8_lossy(&buf[..line_end]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex_part, 16).unwrap_or(0);
+        buf.drain(..line_end + 2);
+
+        if chunk_size == 0 {
+            break;
+        }
+
+        // 讀取並寫入精確 chunk_size 位元組
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            if buf.is_empty() && !read_more(stream, &mut buf, &mut tmp)? {
+                return Ok(total);
+            }
+            let take = remaining.min(buf.len());
+            writer.write_all(&buf[..take])?;
+            buf.drain(..take);
+            remaining -= take;
+            total += take as u64;
+        }
+
+        // 略過每個 chunk 尾端的 \r\n
+        while buf.len() < 2 {
+            if !read_more(stream, &mut buf, &mut tmp)? {
+                return Ok(total);
+            }
+        }
+        if &buf[..2] == b"\r\n" {
+            buf.drain(..2);
+        }
+    }
+
+    Ok(total)
+}
+
 fn handle_upload(
     stream: &mut TcpStream,
     query: &HashMap<String, String>,
     leftover: &[u8],
     content_len: u64,
+    is_chunked: bool,
     shared: &Arc<Mutex<LocalSendShared>>,
 ) -> std::io::Result<()> {
     let session_id = query.get("sessionId").cloned().unwrap_or_default();
@@ -1059,34 +1149,38 @@ fn handle_upload(
     let dest_path = build_unique_incoming_path(&receive_dir, &desc.file_name);
     let mut file = File::create(&dest_path)?;
 
-    let mut written = 0u64;
-    if !leftover.is_empty() {
-        let take = if content_len > 0 {
-            (leftover.len() as u64).min(content_len) as usize
-        } else {
-            leftover.len()
-        };
-        file.write_all(&leftover[..take])?;
-        written += take as u64;
-    }
-
-    let mut buf = [0u8; 65536];
-    while content_len > written {
-        let want = ((content_len - written) as usize).min(buf.len());
-        let n = stream.read(&mut buf[..want])?;
-        if n == 0 {
-            break;
+    if is_chunked {
+        decode_chunked_to_writer(stream, leftover, &mut file)?;
+    } else {
+        let expected = if content_len > 0 { content_len } else { desc.size };
+        let mut written = 0u64;
+        if !leftover.is_empty() {
+            let take = if expected > 0 {
+                (leftover.len() as u64).min(expected) as usize
+            } else {
+                leftover.len()
+            };
+            file.write_all(&leftover[..take])?;
+            written += take as u64;
         }
-        file.write_all(&buf[..n])?;
-        written += n as u64;
+
+        let mut buf = [0u8; 65536];
+        while expected > written {
+            let want = ((expected - written) as usize).min(buf.len());
+            let n = stream.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            written += n as u64;
+        }
     }
     file.flush()?;
     drop(file);
 
-    // 若為 LocalSend 長純文字訊息（帶 preview 的 text/plain 或 text），直接讀取文字交由剪貼簿自動複製
-    let is_text_message = desc.preview.is_some()
-        && (desc.file_type.eq_ignore_ascii_case("text/plain")
-            || desc.file_type.eq_ignore_ascii_case("text"));
+    // 若為 LocalSend 純文字訊息（帶 preview 或 message.txt），直接讀取文字交由剪貼簿自動複製
+    let is_text_message = is_localsend_text_type(&desc.file_type, &desc.file_name, desc.preview.is_some())
+        && (desc.preview.is_some() || desc.file_name.eq_ignore_ascii_case("message.txt"));
     let received_item = if is_text_message {
         let text = fs::read_to_string(&dest_path)
             .ok()
@@ -1433,5 +1527,15 @@ mod tests {
         sender.stop();
         receiver.stop();
         let _ = fs::remove_dir_all(&recv_dir);
+    }
+
+    #[test]
+    fn decodes_http_chunked_upload_body_completely() {
+        let raw_chunked = b"5\r\nHello\r\n7\r\n, World\r\n1\r\n!\r\n0\r\n\r\n";
+        let mut cursor = std::io::Cursor::new(&raw_chunked[4..]);
+        let mut out = Vec::new();
+        let n = decode_chunked_to_writer(&mut cursor, &raw_chunked[..4], &mut out).unwrap();
+        assert_eq!(n, 13);
+        assert_eq!(out, b"Hello, World!");
     }
 }

@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-compose"
-version = "3.7.8"
+version = "3.7.9"
 dependencies = [
  "smooth-motion",
  "smooth-shapes",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "3.7.8"
+version = "3.7.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -137,11 +137,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "3.7.8"
+version = "3.7.9"
 
 [[package]]
 name = "smooth-platform"
-version = "3.7.8"
+version = "3.7.9"
 dependencies = [
  "smooth-core",
  "windows",
@@ -152,14 +152,14 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "3.7.8"
+version = "3.7.9"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "smooth-shell"
-version = "3.7.8"
+version = "3.7.9"
 dependencies = [
  "serde_json",
  "smooth-compose",
@@ -272,7 +272,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "veyntic-ext"
-version = "3.7.8"
+version = "3.7.9"
 dependencies = [
  "veyntic-net",
  "veyntic-sys",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "veyntic-guard"
-version = "3.7.8"
+version = "3.7.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "veyntic-net"
-version = "3.7.8"
+version = "3.7.9"
 dependencies = [
  "serde",
  "serde_json",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "veyntic-sys"
-version = "3.7.8"
+version = "3.7.9"
 dependencies = [
  "serde",
  "serde_json",

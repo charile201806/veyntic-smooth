@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.8：修復 Windows 11 24H2/25H2/26H1（Build 26100+）原生右下角通知橫幅未隱藏問題（新增支援 ShellHost.exe、Xaml_WindowedPopupClass 與 EVENT_OBJECT_UNCLOAKED／NAMECHANGE 事件，並排除誤傷通知中心）。"
+    [string]$Changelog = "Veyntic v3.7.9：真正根治三大關鍵 Bug！（1）修復 acts.rs 原本丟棄點擊座標導致點右側時鐘仍跳去左側展開；（2）修復 LocalSend 按「接收」後文字未同步進入 Veyntic「剪貼簿」清單與 120ms 即時複製；（3）完整支援 LocalSend HTTP chunked 分塊上傳，徹底解決手機傳照片／影片截斷成 3876 bytes 問題。"
 )
 
 $ErrorActionPreference = "Stop"

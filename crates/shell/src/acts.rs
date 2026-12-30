@@ -94,7 +94,10 @@ impl App {
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
-                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps))).then_some(at.from);
+                    // 保留 Home／Start 的實際點擊來源座標，確保點右側時鐘就從右側展開、點左側動態島才從左側展開
+                    let from = (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some()
+                        || matches!(w, What::Home | What::Start | What::Widget(smooth_core::config::Island::Apps)))
+                        .then_some(at.from);
                     self.open(w, Some(at.monitor), from)
                 }
             }

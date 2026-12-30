@@ -1,17 +1,24 @@
-# Veyntic v3.7.8 發行說明
+# Veyntic v3.7.9 發行說明
 
-**版本**：`v3.7.8`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
+**版本**：`v3.7.9`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
 
 ---
 
-## v3.7.8 修復重點
+## v3.7.9 關鍵 Bug 根治
 
-1. **修復 Windows 11 24H2 / 25H2 / 26H1 原生右下角通知橫幅未隱藏問題**
-   - Windows 11 Build `26100+` 將系統通知宿主由 `ShellExperienceHost.exe` 更名為 **`ShellHost.exe`**，且通知橫幅常採預建後取消隱藏（`EVENT_OBJECT_UNCLOAKED`）方式彈出。
-   - 現已同步支援 `ShellHost.exe` 與 `ShellExperienceHost.exe`、`Windows.UI.Core.CoreWindow` 與 `Xaml_WindowedPopupClass`，同時監聽 `SHOW`／`NAMECHANGE`／`UNCLOAKED` 並嚴格排除「通知中心」本身。
+1. **真正根治「點右側時鐘卻從左側展開」**
+   - 查出 `acts.rs` 在 `Act::Toggle` 分支於 `floating_panels = false` 時把 `at.from` 點擊座標丟棄成 `None`，導致 `v3.7.6` 在 `app.rs::open()` 的來源島嶼判斷根本拿不到實際點擊位置。
+   - 現已修正 `acts.rs` 保留 `What::Home` 與 `What::Start` 的實際點擊座標 `at.from`：點右側時鐘確實從右側狀態島展開，點左側動態島才從左側展開。
+2. **修復 LocalSend 收到文字按「接收」不會複製與未進「剪貼簿」分頁**
+   - 相容官方 LocalSend 傳送文字時可能採用的 `text/plain`、`text/plain; charset=utf-8`、`text`、`txt` 或附 `preview` 的 `.txt` 格式，並在待確認通知直接顯示文字摘要。
+   - 點擊「接收」後立即排程 120ms 快速拉取（不再等待 1 秒輪詢），收到文字時**同時寫入 Windows 系統剪貼簿（含 fallback 重試）與 Veyntic 主面板「剪貼簿」清單最頂端**，立刻可 `Ctrl+V` 貼上也能在「剪貼簿」分頁看到。
+3. **順帶根治 iPhone／Android LocalSend 傳照片與影片被截斷成 3876 bytes 的 Bug**
+   - 官方 LocalSend 採用 `Transfer-Encoding: chunked`（不含 `Content-Length`）上傳檔案，導致先前只收到首個緩衝區（約 3876 bytes）；現已完整實作 HTTP/1.1 分塊解碼（並於無 `Content-Length` 時退回 `desc.size`），讓照片、影片與 HEIC→JPG 轉換皆能 100% 完整接收。
 
 ## 完整包含先前所有更新
+
+- Windows 11 Build `26100+`（`ShellHost.exe`）原生右下角通知橫幅隱藏、LocalSend 裝置列一鍵「傳文字」、獨立「搜尋」區塊島嶼、LocalSend 自動帶入電腦名稱 `Veyntic (<電腦名稱>)`。
 
 - 跨裝置快傳雙向文字傳送（手機傳文字自動複製剪貼簿＋LocalSend 裝置清單一鍵「傳文字」）。
 - 右側時鐘點擊就地從右側展開首頁／行事曆（不再從左側跳出）、外觀頁一鍵開啟 Windows 透明效果、獨立「搜尋」圓角膠囊島嶼、LocalSend 自動帶入電腦名稱 `Veyntic (<電腦名稱>)`。

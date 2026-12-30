@@ -10,6 +10,7 @@ use crate::state::*;
 use crate::views::topic;
 use crate::win;
 use smooth_core::edit::TextBox;
+use smooth_core::stash::StashKind;
 use smooth_platform::{clipboard, util, wins};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -183,7 +184,7 @@ impl App {
             self.apply_transfer_snapshot(snap);
             for ev in new_web {
                 if let Some(txt) = ev.text_content {
-                    clipboard::write(self.link_host(), &clipboard::Clip::Text(txt));
+                    self.copy_received_text(txt);
                     self.say("收到快傳文字（已自動複製）", &format!("來自 {}：{}", ev.sender, ev.summary));
                 } else {
                     self.say("收到快傳檔案", &format!("來自 {}：{}", ev.sender, ev.summary));
@@ -191,7 +192,7 @@ impl App {
             }
             for item in new_lan {
                 if let Some(txt) = item.text_content {
-                    clipboard::write(self.link_host(), &clipboard::Clip::Text(txt));
+                    self.copy_received_text(txt);
                     self.say("收到 LocalSend 文字（已自動複製）", &format!("來自 {}：{}", item.sender, item.summary));
                 } else {
                     self.say("收到 LocalSend 檔案", &format!("來自 {}：{}", item.sender, item.summary));
@@ -244,6 +245,19 @@ impl App {
             self.st.ext.power_throttled_count = st.lowered_process_count;
             self.st.ext.power_status = st.last_message;
         }
+    }
+
+    /// 將跨裝置快傳收到的文字同時寫入 Windows 系統剪貼簿與 Veyntic 剪貼簿歷史清單。
+    fn copy_received_text(&mut self, txt: String) {
+        if txt.is_empty() {
+            return;
+        }
+        let clip = clipboard::Clip::Text(txt.clone());
+        if !clipboard::write(self.link_host(), &clip) {
+            let _ = clipboard::write(0, &clip);
+        }
+        self.keep(StashKind::Text(txt));
+        self.dirty |= topic::LISTS | topic::NOTES | topic::VIEW;
     }
 
     fn apply_transfer_snapshot(&mut self, snap: TransferSnapshot) {
@@ -541,6 +555,8 @@ impl App {
                     t.resolve_incoming_request(&sid, true);
                 }
                 self.st.ext.pending_incoming = None;
+                // 接受後立刻於 120ms 內快速拉取收件事件，讓 LocalSend 文字幾乎瞬間寫入剪貼簿
+                self.after(Tick::ExtPoll, 120);
                 self.dirty |= topic::VIEW;
             }
             ExtAct::RejectIncoming(sid) => {
