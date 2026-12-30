@@ -6,11 +6,16 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
+use windows::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
 
 /// 退讓模式：工作列遇見例外軟體重疊時的行為
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,7 +323,15 @@ pub fn mask_api_key(key: &str) -> String {
     format!("{prefix}••••••{suffix}")
 }
 
-/// 原子寫入位元組至檔案（先寫入同目錄暫存檔並同步落盤，再替換目標檔）。
+fn to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// 原子寫入位元組至檔案（先寫入同目錄暫存檔並同步落盤，再以 `ReplaceFileW` 或備份更名安全替換）。
+/// 絕不在替換失敗前直接刪除原檔，並內建 3 次 30ms 短暫退避重試，防範防毒軟體短暫鎖檔造成設定或金鑰遺失。
 pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -335,6 +348,7 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
         .and_then(|n| n.to_str())
         .unwrap_or("data");
     let tmp_path = path.with_file_name(format!("{file_name}.{pid}.{nanos}.tmp"));
+    let bak_path = path.with_file_name(format!("{file_name}.{pid}.{nanos}.bak"));
 
     {
         use std::io::Write;
@@ -343,17 +357,80 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
         f.sync_all().map_err(|e| format!("同步暫存檔至磁碟失敗：{e}"))?;
     }
 
-    // Windows 上 fs::rename 若目標已存在可能失敗，先嘗試直接 rename，失敗則移除舊檔再 rename
-    if fs::rename(&tmp_path, path).is_err() {
-        if path.exists() {
-            let _ = fs::remove_file(path);
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        if !path.exists() {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = e.to_string(),
+            }
+        } else {
+            // 優先透過 Windows 原生 ReplaceFileW 原子替換目標檔，並保留備份檔直到替換成功
+            let dst_w = to_wide_null(path);
+            let tmp_w = to_wide_null(&tmp_path);
+            let bak_w = to_wide_null(&bak_path);
+            let replace_res = unsafe {
+                ReplaceFileW(
+                    PCWSTR::from_raw(dst_w.as_ptr()),
+                    PCWSTR::from_raw(tmp_w.as_ptr()),
+                    PCWSTR::from_raw(bak_w.as_ptr()),
+                    REPLACEFILE_IGNORE_MERGE_ERRORS,
+                    None,
+                    None,
+                )
+            };
+            if replace_res.is_ok() {
+                let _ = fs::remove_file(&bak_path);
+                return Ok(());
+            }
+
+            // 防禦 ReplaceFileW 部分失敗導致原檔暫留於備份路徑
+            if !path.exists() && bak_path.exists() {
+                let _ = fs::rename(&bak_path, path);
+            }
+
+            // 備援安全替換：先將原檔備份更名 path -> bak，再將 tmp -> path；失敗時立即還原 bak -> path
+            let _ = fs::remove_file(&bak_path);
+            match fs::rename(path, &bak_path) {
+                Ok(()) => match fs::rename(&tmp_path, path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&bak_path);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let _ = fs::rename(&bak_path, path);
+                        last_err = e.to_string();
+                    }
+                },
+                Err(e) => {
+                    if !path.exists() && fs::rename(&tmp_path, path).is_ok() {
+                        return Ok(());
+                    }
+                    last_err = format!(
+                        "ReplaceFileW 失敗（{}），備份更名亦失敗（{}）",
+                        replace_res
+                            .err()
+                            .map(|er| er.to_string())
+                            .unwrap_or_default(),
+                        e
+                    );
+                }
+            }
         }
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("替換目標檔案失敗：{e}"));
+
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(30));
         }
     }
-    Ok(())
+
+    // 所有重試皆失敗：確保原檔完好無缺，再清理暫存檔
+    if !path.exists() && bak_path.exists() {
+        let _ = fs::rename(&bak_path, path);
+    } else {
+        let _ = fs::remove_file(&bak_path);
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(format!("替換目標檔案失敗：{last_err}"))
 }
 
 #[cfg(test)]

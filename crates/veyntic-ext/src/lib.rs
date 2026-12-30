@@ -97,7 +97,7 @@ impl ExtRuntime {
             .map(|p| p.auto_epp_enabled || p.auto_bg_throttle_enabled)
             .unwrap_or(false);
         let transfer_active = self.transfer.lock().map(|t| t.is_running()).unwrap_or(false);
-        power_active || transfer_active || self.translate.running || (self.settings.music_lyrics_enabled && self.lyrics.is_running())
+        power_active || transfer_active || self.translate.is_active() || (self.settings.music_lyrics_enabled && self.lyrics.is_running())
     }
 
     /// 關閉所有擴充背景服務並強制執行 SmartPower 全還原。

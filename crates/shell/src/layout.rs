@@ -90,9 +90,11 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
 fn inset(st: &State) -> f32 {
     st.cfg.bar.distance + bar::pill_height(st) + if st.cfg.bar.magnify { 16.0 } else { 10.0 }
 }
-/// How tall a panel of an island can be.
+/// How tall a panel of an island can be (in native DPI panel units).
 pub fn room(st: &State, ctx: Ctx) -> f32 {
-    ctx.h - if st.cfg.bar.floating_panels { inset(st) + MARGIN } else { 24.0 }
+    // 面板採原生 DPI（100%），而工作列依 `general.size` 縮放；計算可用高度時需將 bar inset 換算至原生面板單位，避免 size > 100% 裁切底部控制項
+    let bar_ratio = (st.cfg.general.size / 100.0).clamp(0.7, 1.5);
+    ctx.h - if st.cfg.bar.floating_panels { inset(st) * bar_ratio + MARGIN } else { 24.0 }
 }
 /// What a panel belongs to: opening one closes the one before, which can move its island.
 pub fn anchored(what: &What, from: Rect, places: &[(Island, Rect)]) -> Rect {

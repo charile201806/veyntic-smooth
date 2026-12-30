@@ -5,13 +5,13 @@
 //! - 跨裝置快傳（Web Drop + LocalSend v2）、智慧省電（SmartPower）、即時字幕（Gemini Live）與雙軌更新
 //! - 原生 Win32 `IFileOpenDialog` 選檔／選資料夾
 use crate::app::{App, Tick};
-use crate::jobs::Msg;
+use crate::jobs::{ExtPickKind, Msg};
 use crate::state::*;
 use crate::views::topic;
 use crate::win;
 use smooth_core::edit::TextBox;
 use smooth_core::stash::StashKind;
-use smooth_platform::{clipboard, util, wins};
+use smooth_platform::{clipboard, util};
 use std::path::PathBuf;
 use std::sync::Arc;
 use veyntic_ext::ai_quota;
@@ -164,15 +164,22 @@ impl App {
     }
 
     /// 每秒同步正在運行中的擴充背景服務狀態（快傳裝置／收檔請求、SmartPower tick、即時字幕狀態）。
+    /// 僅在狀態實際變動時標記 `topic::VIEW`，避免待機或歌詞開關開啟時每秒全工作列空轉重繪。
     pub fn poll_ext(&mut self) {
         if !self.ext_rt.any_service_active() {
+            if self.st.ext.translate_running {
+                self.st.ext.translate_running = false;
+                self.st.ext.translate_adjusting_pos = false;
+                self.dirty |= topic::VIEW;
+            }
             return;
         }
+        let mut changed = false;
         let protected = self.ext_rt.settings.power_protected_processes.clone();
         if let Ok(mut p) = self.ext_rt.power.lock() {
             p.tick(&protected);
         }
-        self.sync_power_snapshot();
+        changed |= self.sync_power_snapshot();
 
         let transfer_poll = self
             .ext_rt
@@ -181,33 +188,54 @@ impl App {
             .ok()
             .and_then(|t| t.is_running().then(|| (t.snapshot(), t.take_new_received())));
         if let Some((snap, (new_web, new_lan))) = transfer_poll {
-            self.apply_transfer_snapshot(snap);
+            changed |= self.apply_transfer_snapshot(snap);
             for ev in new_web {
                 if let Some(txt) = ev.text_content {
                     self.copy_received_text(txt);
-                    self.say("收到快傳文字（已自動複製）", &format!("來自 {}：{}", ev.sender, ev.summary));
+                    self.say_bg("收到快傳文字（已自動複製）", &format!("來自 {}：{}", ev.sender, ev.summary));
                 } else {
-                    self.say("收到快傳檔案", &format!("來自 {}：{}", ev.sender, ev.summary));
+                    self.say_bg("收到快傳檔案", &format!("來自 {}：{}", ev.sender, ev.summary));
                 }
+                changed = true;
             }
             for item in new_lan {
                 if let Some(txt) = item.text_content {
                     self.copy_received_text(txt);
-                    self.say("收到 LocalSend 文字（已自動複製）", &format!("來自 {}：{}", item.sender, item.summary));
+                    self.say_bg("收到 LocalSend 文字（已自動複製）", &format!("來自 {}：{}", item.sender, item.summary));
                 } else {
-                    self.say("收到 LocalSend 檔案", &format!("來自 {}：{}", item.sender, item.summary));
+                    self.say_bg("收到 LocalSend 檔案", &format!("來自 {}：{}", item.sender, item.summary));
                 }
+                changed = true;
             }
         }
 
-        if self.ext_rt.translate.running {
+        if self.ext_rt.translate.running || self.st.ext.translate_running {
             let snap = self.ext_rt.translate.snapshot();
-            self.st.ext.translate_running = snap.active;
-            self.st.ext.translate_adjusting_pos = snap.edit_position_mode;
-            if let Some(err) = snap.last_error {
-                self.st.ext.translate_status = err;
+            let active = self.ext_rt.translate.is_active();
+            if self.st.ext.translate_running != active {
+                self.st.ext.translate_running = active;
+                changed = true;
+            }
+            if !active && self.ext_rt.translate.running {
+                // 背景音訊或 WebSocket 因錯誤結束時，自動清理控制器狀態並停止輪詢
+                self.ext_rt.translate.stop();
+            }
+            if self.st.ext.translate_adjusting_pos != snap.edit_position_mode {
+                self.st.ext.translate_adjusting_pos = snap.edit_position_mode;
+                changed = true;
+            }
+            let next_status = if let Some(err) = snap.last_error {
+                err
             } else if !snap.status_message.is_empty() {
-                self.st.ext.translate_status = snap.status_message;
+                snap.status_message
+            } else if !active {
+                "待機中".to_string()
+            } else {
+                self.st.ext.translate_status.clone()
+            };
+            if self.st.ext.translate_status != next_status {
+                self.st.ext.translate_status = next_status;
+                changed = true;
             }
         }
 
@@ -231,20 +259,52 @@ impl App {
             }
         }
 
-        self.dirty |= topic::VIEW;
+        if changed {
+            self.dirty |= topic::VIEW;
+        }
         self.ensure_ext_poll();
     }
 
-    fn sync_power_snapshot(&mut self) {
-        if let Ok(p) = self.ext_rt.power.lock() {
-            let st = p.status();
-            self.st.ext.power_auto_enabled = st.auto_epp_enabled;
-            self.st.ext.power_bg_throttle = st.auto_bg_throttle_enabled;
-            self.st.ext.power_epp_mode = from_epp_profile(st.profile);
-            self.st.ext.power_epp_value = st.current_epp.map(|v| v.min(100) as u8);
-            self.st.ext.power_throttled_count = st.lowered_process_count;
-            self.st.ext.power_status = st.last_message;
+    /// 供背景事件（自動更新／快傳收到檔案或請求）發送膠囊通知：遵守請勿打擾、專注模式、遊戲中與「在膠囊列中顯示」設定。
+    fn say_bg(&mut self, title: &str, body: &str) {
+        if self.st.cfg.alerts.in_pill && !self.quiet() && !self.game {
+            self.say(title, body);
         }
+    }
+
+    fn sync_power_snapshot(&mut self) -> bool {
+        let Ok(p) = self.ext_rt.power.lock() else {
+            return false;
+        };
+        let st = p.status();
+        let mode = from_epp_profile(st.profile);
+        let epp_val = st.current_epp.map(|v| v.min(100) as u8);
+        let mut changed = false;
+        if self.st.ext.power_auto_enabled != st.auto_epp_enabled {
+            self.st.ext.power_auto_enabled = st.auto_epp_enabled;
+            changed = true;
+        }
+        if self.st.ext.power_bg_throttle != st.auto_bg_throttle_enabled {
+            self.st.ext.power_bg_throttle = st.auto_bg_throttle_enabled;
+            changed = true;
+        }
+        if self.st.ext.power_epp_mode != mode {
+            self.st.ext.power_epp_mode = mode;
+            changed = true;
+        }
+        if self.st.ext.power_epp_value != epp_val {
+            self.st.ext.power_epp_value = epp_val;
+            changed = true;
+        }
+        if self.st.ext.power_throttled_count != st.lowered_process_count {
+            self.st.ext.power_throttled_count = st.lowered_process_count;
+            changed = true;
+        }
+        if self.st.ext.power_status != st.last_message {
+            self.st.ext.power_status = st.last_message;
+            changed = true;
+        }
+        changed
     }
 
     /// 將跨裝置快傳收到的文字同時寫入 Windows 系統剪貼簿與 Veyntic 剪貼簿歷史清單。
@@ -260,33 +320,50 @@ impl App {
         self.dirty |= topic::LISTS | topic::NOTES | topic::VIEW;
     }
 
-    fn apply_transfer_snapshot(&mut self, snap: TransferSnapshot) {
+    fn apply_transfer_snapshot(&mut self, snap: TransferSnapshot) -> bool {
         let had_pending = self.st.ext.pending_incoming.as_ref().map(|p| p.session_id.clone());
-        self.st.ext.transfer_running = snap.active;
-        self.st.ext.transfer_url = snap.webdrop_url;
-        self.st.ext.transfer_pin = snap.pairing_code;
-        self.st.ext.transfer_qr = snap.qr_matrix.map(|q| (q.size, q.modules));
-        self.st.ext.transfer_peers = snap
+        let next_peers: Vec<TransferPeerUi> = snap
             .peers
             .into_iter()
             .map(|p| TransferPeerUi { id: p.fingerprint, alias: p.alias, ip: p.ip, port: p.port })
             .collect();
-        self.st.ext.pending_incoming = snap.pending_requests.into_iter().next().map(|req| IncomingTransferUi {
+        let next_pending = snap.pending_requests.into_iter().next().map(|req| IncomingTransferUi {
             session_id: req.request_id,
             sender: req.sender_alias,
             summary: req.summary,
         });
-        if snap.active {
-            self.st.ext.transfer_status = format!("Web Drop {} · 區網 {} 台裝置", snap.lan_ip, self.st.ext.transfer_peers.len());
+        let next_status = if snap.active {
+            format!("Web Drop {} · 區網 {} 台裝置", snap.lan_ip, next_peers.len())
         } else {
-            self.st.ext.transfer_status = "未啟動（待機零耗能）".into();
+            "未啟動（待機零耗能）".into()
+        };
+        let next_qr = snap.qr_matrix.map(|q| (q.size, q.modules));
+
+        let changed = self.st.ext.transfer_running != snap.active
+            || self.st.ext.transfer_url != snap.webdrop_url
+            || self.st.ext.transfer_pin != snap.pairing_code
+            || self.st.ext.transfer_peers.len() != next_peers.len()
+            || self.st.ext.transfer_peers.iter().zip(&next_peers).any(|(a, b)| a.id != b.id || a.alias != b.alias || a.ip != b.ip || a.port != b.port)
+            || self.st.ext.pending_incoming.as_ref().map(|p| (&p.session_id, &p.summary)) != next_pending.as_ref().map(|p| (&p.session_id, &p.summary))
+            || self.st.ext.transfer_status != next_status
+            || self.st.ext.transfer_qr.is_some() != next_qr.is_some();
+
+        self.st.ext.transfer_running = snap.active;
+        self.st.ext.transfer_url = snap.webdrop_url;
+        self.st.ext.transfer_pin = snap.pairing_code;
+        if self.st.ext.transfer_qr.is_none() || changed {
+            self.st.ext.transfer_qr = next_qr;
         }
-        // 有新的 LocalSend 傳入請求時，透過鎖高通知膠囊即時提示使用者
+        self.st.ext.transfer_peers = next_peers;
+        self.st.ext.pending_incoming = next_pending;
+        self.st.ext.transfer_status = next_status;
+        // 有新的 LocalSend 傳入請求時，透過鎖高通知膠囊即時提示使用者（遵守請勿打擾／遊戲中）
         if let Some(inc) = self.st.ext.pending_incoming.clone() {
             if had_pending.as_deref() != Some(inc.session_id.as_str()) {
-                self.say("跨裝置快傳", &format!("{} 想傳送：{}", inc.sender, inc.summary));
+                self.say_bg("跨裝置快傳", &format!("{} 想傳送：{}", inc.sender, inc.summary));
             }
         }
+        changed
     }
 
     /// 掃描目前桌面上可見的應用程式視窗清單，供設定頁「一鍵勾選加入例外名單」使用。
@@ -389,7 +466,7 @@ impl App {
                 self.st.ext.update_download_url = Some(release.download_url.clone());
                 self.st.ext.update_sha256 = Some(release.sha256.clone());
                 self.st.ext.update_status = format!("發現新版本 v{}，點擊即可原地更新", release.version);
-                self.say("發現新版本", &format!("Veyntic Smooth v{} 已就緒", release.version));
+                self.say_bg("發現新版本", &format!("Veyntic Smooth v{} 已就緒", release.version));
                 self.ext_rt.available_release = Some(release);
             }
             UpdateCheckResult::Error(e) => {
@@ -412,6 +489,109 @@ impl App {
             Err(err) => self.say("傳送失敗", &err),
         }
         self.dirty |= topic::VIEW;
+    }
+
+    /// 同步即時字幕懸浮條拖曳後的新座標回主執行緒記憶體設定並落盤，避免後續存檔覆寫遺失。
+    pub fn on_ext_translate_pos(&mut self, x: i32, y: i32) {
+        self.ext_rt.settings.translate_overlay_pos = Some((x, y));
+        self.ext_rt.save_settings();
+    }
+
+    /// 於背景執行緒開啟原生選檔／選資料夾對話框，先收起置頂面板避免阻塞主執行緒或被面板遮擋。
+    fn spawn_ext_picker(&mut self, folder: bool, kind: ExtPickKind) {
+        self.close(false);
+        let link = self.link.clone();
+        util::thread("ext-file-picker", move || {
+            let picked = pick_path_dialog(folder);
+            link.send(Msg::ExtPathPicked(kind, picked));
+        });
+    }
+
+    /// 處理背景檔案／資料夾選取對話框回傳結果。
+    pub fn on_ext_path_picked(&mut self, kind: ExtPickKind, picked: Option<PathBuf>) {
+        let Some(path) = picked else {
+            return;
+        };
+        match kind {
+            ExtPickKind::ReceiveFolder => {
+                self.ext_rt.settings.transfer_save_dir = Some(path.clone());
+                self.ext_rt.save_settings();
+                self.st.ext.transfer_receive_dir = path.to_string_lossy().into_owned();
+                let tcfg = self.build_transfer_config();
+                if let Ok(mut t) = self.ext_rt.transfer.lock() {
+                    t.update_config(tcfg);
+                }
+                self.say("跨裝置快傳", &format!("已更新收檔資料夾：{}", self.st.ext.transfer_receive_dir));
+                self.dirty |= topic::VIEW;
+            }
+            ExtPickKind::SendFileToPeer(peer_id) => {
+                self.dispatch_localsend_file(peer_id, path);
+            }
+            ExtPickKind::ShareTransferFile => {
+                if !self.st.ext.transfer_running {
+                    self.handle_ext_act(ExtAct::ToggleTransfer);
+                }
+                let res = self.ext_rt.transfer.lock().ok().map(|t| t.add_web_share_file(&path));
+                match res {
+                    Some(Ok(item)) => self.say("已加入快傳分享", &item.title),
+                    Some(Err(e)) => self.say("加入快傳失敗", &e),
+                    None => {}
+                }
+                self.st.ext.transfer_qr_open = true;
+                self.dirty |= topic::VIEW;
+            }
+            ExtPickKind::ShareTransferPhoto => {
+                if !self.st.ext.transfer_running {
+                    self.handle_ext_act(ExtAct::ToggleTransfer);
+                }
+                let res = self.ext_rt.transfer.lock().ok().map(|t| t.share_photo_file(&path, None));
+                match res {
+                    Some(Ok(msg)) => self.say("已分享照片至手機", &msg),
+                    Some(Err(e)) => self.say("分享照片失敗", &e),
+                    None => {}
+                }
+                self.st.ext.transfer_qr_open = true;
+                self.dirty |= topic::VIEW;
+            }
+        }
+    }
+
+    /// 釋放 `TransferManager` 外層鎖後再於背景執行緒透過 `Arc<LocalSendService>` 傳檔，絕不凍結 UI 主執行緒。
+    fn dispatch_localsend_file(&mut self, peer_id: String, file: PathBuf) {
+        let handle = self.ext_rt.transfer.lock().ok().and_then(|t| t.localsend_handle());
+        let Some(ls) = handle else {
+            self.say("傳送失敗", "LocalSend 服務尚未啟動。");
+            return;
+        };
+        let Some(peer) = ls.peers().into_iter().find(|p| p.fingerprint == peer_id) else {
+            self.say("傳送失敗", "找不到指定的區網裝置，請重新整理裝置清單。");
+            return;
+        };
+        let link = self.link.clone();
+        util::thread("localsend-tx", move || {
+            let res = ls.send_files_to_peer(&peer, &[file]);
+            link.send(Msg::ExtTransferSent(res));
+        });
+        self.say("跨裝置快傳", "正在傳送檔案…");
+    }
+
+    /// 釋放 `TransferManager` 外層鎖後再於背景執行緒透過 `Arc<LocalSendService>` 傳送文字，絕不凍結 UI 主執行緒。
+    fn dispatch_localsend_text(&mut self, peer_id: String, text: String) {
+        let handle = self.ext_rt.transfer.lock().ok().and_then(|t| t.localsend_handle());
+        let Some(ls) = handle else {
+            self.say("傳送失敗", "LocalSend 服務尚未啟動。");
+            return;
+        };
+        let Some(peer) = ls.peers().into_iter().find(|p| p.fingerprint == peer_id) else {
+            self.say("傳送失敗", "找不到指定的區網裝置，請重新整理裝置清單。");
+            return;
+        };
+        let link = self.link.clone();
+        util::thread("localsend-tx-text", move || {
+            let res = ls.send_text_to_peer(&peer, &text);
+            link.send(Msg::ExtTransferSent(res));
+        });
+        self.say("跨裝置快傳", "正在透過 LocalSend 傳送文字…");
     }
 
     fn build_transfer_config(&self) -> TransferConfig {
@@ -471,7 +651,12 @@ impl App {
                 if !self.st.ext.transfer_running {
                     self.handle_ext_act(ExtAct::ToggleTransfer);
                 }
-                self.st.ext.transfer_peers_open ^= true;
+                // 若啟動失敗則不展開裝置面板，避免按鈕狀態錯亂顯示「收起裝置」
+                if self.st.ext.transfer_running {
+                    self.st.ext.transfer_peers_open ^= true;
+                } else {
+                    self.st.ext.transfer_peers_open = false;
+                }
                 self.dirty |= topic::VIEW;
             }
             ExtAct::CopyTransferUrl => {
@@ -492,30 +677,10 @@ impl App {
                 let _ = util::open(&dir.to_string_lossy());
             }
             ExtAct::PickReceiveFolder => {
-                if let Some(p) = pick_path_dialog(true) {
-                    self.ext_rt.settings.transfer_save_dir = Some(p.clone());
-                    self.ext_rt.save_settings();
-                    self.st.ext.transfer_receive_dir = p.to_string_lossy().into_owned();
-                    let tcfg = self.build_transfer_config();
-                    if let Ok(mut t) = self.ext_rt.transfer.lock() {
-                        t.update_config(tcfg);
-                    }
-                    self.dirty |= topic::VIEW;
-                }
+                self.spawn_ext_picker(true, ExtPickKind::ReceiveFolder);
             }
             ExtAct::SendFileToPeer(peer_id) => {
-                if let Some(file) = pick_path_dialog(false) {
-                    let transfer = Arc::clone(&self.ext_rt.transfer);
-                    let link = self.link.clone();
-                    util::thread("localsend-tx", move || {
-                        let res = transfer
-                            .lock()
-                            .map_err(|_| "快傳服務鎖定失敗".to_string())
-                            .and_then(|t| t.send_files_to_peer(&peer_id, &[file]));
-                        link.send(Msg::ExtTransferSent(res));
-                    });
-                    self.say("跨裝置快傳", "正在傳送檔案…");
-                }
+                self.spawn_ext_picker(false, ExtPickKind::SendFileToPeer(peer_id));
             }
             ExtAct::SendTextToPeer(peer_id) => {
                 // 優先傳送「傳文字」輸入框內的文字；若輸入框為空則自動讀取剪貼簿文字直傳 LocalSend 裝置
@@ -526,21 +691,12 @@ impl App {
                     clipboard::read_text(self.link_host()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
                 };
                 if let Some(text) = payload {
-                    let transfer = Arc::clone(&self.ext_rt.transfer);
-                    let link = self.link.clone();
-                    util::thread("localsend-tx-text", move || {
-                        let res = transfer
-                            .lock()
-                            .map_err(|_| "快傳服務鎖定失敗".to_string())
-                            .and_then(|t| t.send_text_to_peer(&peer_id, &text));
-                        link.send(Msg::ExtTransferSent(res));
-                    });
                     self.st.drafts.insert(Field::TransferText, TextBox::default());
                     self.st.ext.transfer_text_open = false;
                     if self.st.field == Some(Field::TransferText) {
                         self.set_field(None);
                     }
-                    self.say("跨裝置快傳", "正在透過 LocalSend 傳送文字…");
+                    self.dispatch_localsend_text(peer_id, text);
                     self.dirty |= topic::VIEW | topic::EDIT;
                 } else {
                     self.st.ext.transfer_text_open = true;
@@ -626,10 +782,9 @@ impl App {
                                 show_overlay: true,
                                 overlay_position: self.ext_rt.settings.translate_overlay_pos,
                             };
-                            let on_pos = Arc::new(|x: i32, y: i32| {
-                                let mut s = config::load_settings();
-                                s.translate_overlay_pos = Some((x, y));
-                                let _ = config::save_settings(&s);
+                            let link_pos = self.link.clone();
+                            let on_pos = Arc::new(move |x: i32, y: i32| {
+                                link_pos.send(Msg::ExtTranslatePos(x, y));
                             });
                             match self.ext_rt.translate.start(&api_key, tcfg, Some(on_pos)) {
                                 Ok(()) => {
@@ -658,7 +813,10 @@ impl App {
             ExtAct::SetTranslateLang(lang) => {
                 self.ext_rt.settings.translate_target_lang = lang.clone();
                 self.ext_rt.save_settings();
-                self.st.ext.translate_target_lang = lang;
+                self.st.ext.translate_target_lang = lang.clone();
+                if let Err(e) = self.ext_rt.translate.set_target_lang(&lang) {
+                    self.say("即時字幕切換語言失敗", &e);
+                }
                 self.dirty |= topic::VIEW;
             }
             ExtAct::ToggleTranslatePos => {
@@ -694,6 +852,9 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             ExtAct::CheckUpdate => {
+                if self.st.ext.update_checking || self.st.ext.update_downloading {
+                    return;
+                }
                 self.st.ext.update_checking = true;
                 self.st.ext.update_status = "正在檢查最新版本…".into();
                 let link = self.link.clone();
@@ -705,6 +866,9 @@ impl App {
                 self.dirty |= topic::VIEW | topic::UPDATE;
             }
             ExtAct::ApplyUpdate => {
+                if self.st.ext.update_downloading {
+                    return;
+                }
                 let Some(release) = self.ext_rt.available_release.clone() else {
                     self.handle_ext_act(ExtAct::CheckUpdate);
                     return;
@@ -817,34 +981,10 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             ExtAct::ShareTransferFile => {
-                if !self.st.ext.transfer_running {
-                    self.handle_ext_act(ExtAct::ToggleTransfer);
-                }
-                if let Some(file) = pick_path_dialog(false) {
-                    let res = self.ext_rt.transfer.lock().ok().map(|t| t.add_web_share_file(&file));
-                    match res {
-                        Some(Ok(item)) => self.say("已加入快傳分享", &item.title),
-                        Some(Err(e)) => self.say("加入快傳失敗", &e),
-                        None => {}
-                    }
-                    self.st.ext.transfer_qr_open = true;
-                    self.dirty |= topic::VIEW;
-                }
+                self.spawn_ext_picker(false, ExtPickKind::ShareTransferFile);
             }
             ExtAct::ShareTransferPhoto => {
-                if !self.st.ext.transfer_running {
-                    self.handle_ext_act(ExtAct::ToggleTransfer);
-                }
-                if let Some(file) = pick_path_dialog(false) {
-                    let res = self.ext_rt.transfer.lock().ok().map(|t| t.share_photo_file(&file, None));
-                    match res {
-                        Some(Ok(msg)) => self.say("已分享照片至手機", &msg),
-                        Some(Err(e)) => self.say("分享照片失敗", &e),
-                        None => {}
-                    }
-                    self.st.ext.transfer_qr_open = true;
-                    self.dirty |= topic::VIEW;
-                }
+                self.spawn_ext_picker(false, ExtPickKind::ShareTransferPhoto);
             }
             ExtAct::ShareClipboardContent => {
                 if !self.st.ext.transfer_running {
@@ -899,6 +1039,7 @@ impl App {
                 self.ext_rt.settings.show_antigravity_quota = next;
                 self.ext_rt.save_settings();
                 self.st.ext.show_antigravity_quota = next;
+                crate::jobs::limits(&self.link, &self.st.cfg.ai, next);
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
             ExtAct::CalibrateAntigravity(pct) => {
@@ -906,6 +1047,7 @@ impl App {
                     self.say("Antigravity 校準失敗", &e);
                 } else {
                     self.st.ext.antigravity_used_pct = pct;
+                    crate::jobs::limits(&self.link, &self.st.cfg.ai, self.st.ext.show_antigravity_quota);
                     self.say("Antigravity 額度", &format!("已更新為 {pct}%（5 小時視窗）"));
                 }
                 self.dirty |= topic::VIEW | topic::LIMITS;
@@ -920,11 +1062,9 @@ impl App {
         }
     }
 
-    /// 若例外不覆蓋名單非空，確保開啟 `wins::FOLLOW` 零輪詢視窗移動／最大化事件監聽。
-    pub fn sync_non_overlay_follow(&self) {
-        if !self.ext_rt.settings.non_overlay_rules.is_empty() {
-            wins::FOLLOW.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+    /// 依例外不覆蓋名單與工作列設定重新計算 `wins::FOLLOW`，清空規則後立刻停止多餘事件監聽。
+    pub fn sync_non_overlay_follow(&mut self) {
+        self.reserve();
     }
 
     /// 處理擴充輸入欄位按 Enter / 儲存鍵的提交。

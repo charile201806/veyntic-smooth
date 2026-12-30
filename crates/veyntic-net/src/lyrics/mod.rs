@@ -52,7 +52,7 @@ struct SharedLyricsState {
     bridge: Option<BridgeCaption>,
     cache: HashMap<String, Option<Vec<SyncedLyricLine>>>,
     active_track_key: String,
-    in_flight_key: String,
+    in_flight_key: Option<String>,
     current_pos_secs: f64,
     playing: bool,
     last_lrc: Option<LyricSnapshot>,
@@ -80,7 +80,7 @@ impl LyricsController {
                 bridge: None,
                 cache: HashMap::new(),
                 active_track_key: String::new(),
-                in_flight_key: String::new(),
+                in_flight_key: None,
                 current_pos_secs: 0.0,
                 playing: false,
                 last_lrc: None,
@@ -112,6 +112,8 @@ impl LyricsController {
             g.bridge = None;
             g.last_lrc = None;
             g.playing = false;
+            // 停用時清空查詢中旗標，避免中途停用再重啟後該曲目永久跳過 LRCLIB
+            g.in_flight_key = None;
         }
     }
 
@@ -182,10 +184,10 @@ impl LyricsController {
                         is_synced: true,
                     });
                 false
-            } else if g.in_flight_key == track_key {
+            } else if g.in_flight_key.as_deref() == Some(track_key.as_str()) {
                 false
             } else {
-                g.in_flight_key = track_key.clone();
+                g.in_flight_key = Some(track_key.clone());
                 true
             }
         };
@@ -201,11 +203,16 @@ impl LyricsController {
                 .spawn(move || {
                     let fetched = fetch_lrclib_synced(&t_owned, &a_owned, dur_secs);
                     if !r_clone.load(Ordering::Relaxed) {
+                        if let Ok(mut g) = s_clone.lock() {
+                            if g.in_flight_key.as_deref() == Some(key_owned.as_str()) {
+                                g.in_flight_key = None;
+                            }
+                        }
                         return;
                     }
                     if let Ok(mut g) = s_clone.lock() {
-                        if g.in_flight_key == key_owned {
-                            g.in_flight_key.clear();
+                        if g.in_flight_key.as_deref() == Some(key_owned.as_str()) {
+                            g.in_flight_key = None;
                         }
                         if g.cache.len() > 128 {
                             g.cache.clear();
@@ -307,12 +314,14 @@ fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
     let sec: u32 = sec_s.trim().parse().ok()?;
     let frac = match frac_s {
         Some(f) if !f.is_empty() => {
-            let val: f64 = f.parse().ok()?;
-            match f.len() {
-                1 => val / 10.0,
-                2 => val / 100.0,
-                _ => val / 10f64.powi(f.len().min(6) as i32),
+            // 嚴格驗證小數段全為 ASCII 數字，拒絕負號、NaN、inf 等異常格式
+            if !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
+            // 超長小數截取前 6 位再依實際位數換算，避免小數進位或算錯秒數
+            let clipped = &f[..f.len().min(6)];
+            let val: u32 = clipped.parse().ok()?;
+            val as f64 / 10f64.powi(clipped.len() as i32)
         }
         _ => 0.0,
     };
@@ -417,24 +426,46 @@ fn run_bridge_server(running: Arc<AtomicBool>, state: Arc<Mutex<SharedLyricsStat
 }
 
 fn handle_bridge_client(stream: &mut TcpStream, state: &Arc<Mutex<SharedLyricsState>>) {
-    let mut buf = [0u8; 16384];
-    let Ok(n) = stream.read(&mut buf) else {
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    const MAX_BODY_BYTES: usize = 64 * 1024;
+
+    // 迴圈讀取直到完整取得 HTTP 標頭（\r\n\r\n）
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    while buf.len() < MAX_HEADER_BYTES {
+        let Ok(n) = stream.read(&mut tmp) else {
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos);
+            break;
+        }
+    }
+    let Some(end_idx) = header_end else {
         return;
     };
-    if n == 0 {
-        return;
-    }
-    let raw = String::from_utf8_lossy(&buf[..n]);
-    let (headers_str, body_str) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
 
+    let headers_str = String::from_utf8_lossy(&buf[..end_idx]).to_string();
     let mut host = "";
     let mut origin = "";
+    let mut content_len: usize = 0;
     for line in headers_str.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("host") {
-                host = v.trim();
-            } else if k.trim().eq_ignore_ascii_case("origin") {
-                origin = v.trim();
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("host") {
+                host = val;
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = val;
+            } else if key.eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = val.parse::<usize>() {
+                    content_len = len;
+                }
             }
         }
     }
@@ -444,12 +475,33 @@ fn handle_bridge_client(stream: &mut TcpStream, state: &Arc<Mutex<SharedLyricsSt
         return;
     }
 
-    if raw.starts_with("OPTIONS ") {
+    if headers_str.starts_with("OPTIONS ") {
         let _ = write_bridge_response(stream, "204 No Content", origin);
         return;
     }
 
-    if raw.starts_with("POST ") {
+    if headers_str.starts_with("POST ") {
+        if content_len > MAX_BODY_BYTES {
+            let _ = write_bridge_response(stream, "413 Payload Too Large", origin);
+            return;
+        }
+        let leftover = &buf[end_idx + 4..];
+        let mut body = Vec::with_capacity(content_len.max(leftover.len()));
+        if content_len > 0 {
+            let take = leftover.len().min(content_len);
+            body.extend_from_slice(&leftover[..take]);
+            while body.len() < content_len {
+                let want = (content_len - body.len()).min(tmp.len());
+                match stream.read(&mut tmp[..want]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => body.extend_from_slice(&tmp[..n]),
+                }
+            }
+        } else {
+            body.extend_from_slice(&leftover[..leftover.len().min(MAX_BODY_BYTES)]);
+        }
+
+        let body_str = String::from_utf8_lossy(&body);
         if let Some((snapshot, active)) = parse_bridge_payload(body_str.trim()) {
             if let Ok(mut g) = state.lock() {
                 g.bridge = Some(BridgeCaption {

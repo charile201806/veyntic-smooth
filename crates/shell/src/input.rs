@@ -1319,13 +1319,15 @@ impl App {
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Notifications => {
-                if self.screen(self.here()).is_some_and(|s| crate::views::crowded_out(&self.st, s.ctx)) {
+                // 使用原生 DPI 面板上下文判斷月曆是否擁擠，避免 `size != 100%` 誤判
+                if self.screen(self.here()).is_some_and(|s| crate::views::crowded_out(&self.st, s.panel_ctx())) {
                     self.st.month = false;
                 }
                 if self.panel() == Some(&What::Home) && self.st.tab != Tab::Notes {
+                    // 已開啟首頁時直接切換至通知分頁，保留目前所在島嶼（避免右側時鐘開啟的面板跳去左側）
                     self.set_field(None);
                     self.st.tab = Tab::Notes;
-                    self.open(What::Home, Some(self.here()), None);
+                    self.dirty |= topic::VIEW;
                 } else {
                     self.st.tab = Tab::Notes;
                     toggle(self, What::Home, false);

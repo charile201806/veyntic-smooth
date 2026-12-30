@@ -358,6 +358,10 @@ impl Overlay {
     fn ctx_for(&self, scale: f32) -> Ctx {
         Ctx { w: self.m.w as f32 / scale, h: self.m.h as f32 / scale, ..self.ctx }
     }
+    /// 取得原生 DPI 下的面板邏輯視口（與工作列 `size` 縮放解耦）。
+    pub fn panel_ctx(&self) -> Ctx {
+        self.ctx_for(self.m.scale)
+    }
     /// 計算面板在原生 DPI (`m.scale`) 下的邏輯尺寸，並換算為 overlay 座標系 (`self.scale`) 下的對應大小。
     fn panel_overlay_size(&self, st: &State, sh: &smooth_compose::painter::Shared, what: &What) -> (f32, f32) {
         let ps = self.scale_for(what);
@@ -369,8 +373,9 @@ impl Overlay {
     /// 更新底緣 2px 無縫遮色層（僅於有最大化視窗且非全螢幕獨佔時顯示，並固定位於工作列下方）。
     pub fn sync_seam(&mut self, active: bool, force: bool) {
         let anchor = if !self.out { self.show } else { self.input };
+        let behind_guest = self.guest != 0 && smooth_platform::wins::exists(self.guest);
         if let Some(seam) = &mut self.seam {
-            seam.sync(active, force, anchor);
+            seam.sync(active, force, anchor, behind_guest);
         }
     }
 
@@ -1327,7 +1332,8 @@ impl Overlay {
             self.lift_up(self.input);
         }
         if let Some(seam) = &self.seam {
-            seam.stack_below(if !self.out { self.show } else { self.input });
+            let behind_guest = self.guest != 0 && smooth_platform::wins::exists(self.guest);
+            seam.stack_below(if !self.out { self.show } else { self.input }, behind_guest);
         }
     }
     fn lift_up(&self, h: isize) {

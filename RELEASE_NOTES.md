@@ -1,24 +1,35 @@
-# Veyntic v3.7.9 發行說明
+# Veyntic v3.8.0 穩定大修版發行說明
 
-**版本**：`v3.7.9`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
+**版本**：`v3.8.0`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
 
 ---
 
-## v3.7.9 關鍵 Bug 根治
+## v3.8.0 全專案深度稽核 P0／P1／P2 Bug 全面清零
 
-1. **真正根治「點右側時鐘卻從左側展開」**
-   - 查出 `acts.rs` 在 `Act::Toggle` 分支於 `floating_panels = false` 時把 `at.from` 點擊座標丟棄成 `None`，導致 `v3.7.6` 在 `app.rs::open()` 的來源島嶼判斷根本拿不到實際點擊位置。
-   - 現已修正 `acts.rs` 保留 `What::Home` 與 `What::Start` 的實際點擊座標 `at.from`：點右側時鐘確實從右側狀態島展開，點左側動態島才從左側展開。
-2. **修復 LocalSend 收到文字按「接收」不會複製與未進「剪貼簿」分頁**
-   - 相容官方 LocalSend 傳送文字時可能採用的 `text/plain`、`text/plain; charset=utf-8`、`text`、`txt` 或附 `preview` 的 `.txt` 格式，並在待確認通知直接顯示文字摘要。
-   - 點擊「接收」後立即排程 120ms 快速拉取（不再等待 1 秒輪詢），收到文字時**同時寫入 Windows 系統剪貼簿（含 fallback 重試）與 Veyntic 主面板「剪貼簿」清單最頂端**，立刻可 `Ctrl+V` 貼上也能在「剪貼簿」分頁看到。
-3. **順帶根治 iPhone／Android LocalSend 傳照片與影片被截斷成 3876 bytes 的 Bug**
-   - 官方 LocalSend 採用 `Transfer-Encoding: chunked`（不含 `Content-Length`）上傳檔案，導致先前只收到首個緩衝區（約 3876 bytes）；現已完整實作 HTTP/1.1 分塊解碼（並於無 `Content-Length` 時退回 `desc.size`），讓照片、影片與 HEIC→JPG 轉換皆能 100% 完整接收。
+### 1. 致命死鎖與 UI 凍結全面根治（P0）
+- **跨裝置快傳無鎖傳送**：LocalSend 傳檔／傳文字改於釋放 `TransferManager` 外層鎖後在背景透過 `Arc<LocalSendService>` 串流傳輸，徹底消除傳檔時工作列凍結。
+- **即時字幕死鎖根治**：解除 `reset_overlay_position()` 自我死鎖與拖曳字幕 AB-BA 死鎖；修復視窗建立前 `set_edit_mode(true)` 失效問題。
+- **原生通知隱藏安全復原與無死鎖退出**：記錄曾隱藏的 Windows 11 通知視窗座標，關閉開關或退出時自動解除 `DWMWA_CLOAK` 並歸位；透過 `PeekMessageW` + `Condvar` 根治 `stop()` 競態死鎖；精準辨識 `ShellHost.exe` 橫幅並排除所有系統面板防誤殺。
+- **非同步系統選檔對話框**：變更資料夾／傳檔案／傳照片改於背景執行緒開啟 `IFileOpenDialog`（並先收起置頂面板），不再卡住主執行緒或被面板遮擋。
+- **緊急工作列還原與設定檔原子寫入**：`veyntic-guard` 完整支援列舉所有螢幕原生工作列並解除 `DWMWA_CLOAK`、`LWA_ALPHA` 與 `ABS_AUTOHIDE`；`atomic_write_bytes` 改用 `ReplaceFileW` 與 `.bak` 還原機制，防毒短暫鎖檔絕不遺失設定或金鑰。
 
-## 完整包含先前所有更新
+### 2. 核心功能與效能升級（P1）
+- **Antigravity AI 額度正式接線**：開啟開關或點擊 0%～90% 快速校準後，立即同步至 AI 額度島嶼與明細面板。
+- **待機零無謂重繪**：`poll_ext()` 僅在狀態實際變動時才重繪介面，徹底消除開啟歌詞或快傳後每秒全工作列空轉耗電。
+- **跨裝置快傳全面強化**：
+  - LocalSend：支援 `/prepare-upload` 與 `/register` 的 `chunked`、`parse_simple_query` URL 解碼、防空 `descriptors` panic、收檔中斷自動刪殘檔回 `400`、防並發 TOCTOU、64KB 串流上傳（大檔不再整檔載入記憶體）、UDP 廣播回報不阻塞 `stop()`。
+  - Web Drop：手機網頁改採指紋比對僅在清單變更時更新 DOM、圖片加上 `Cache-Control` 與 `Arc<Vec<u8>>` 避免每 3 秒重抓全部原圖；`/favicon.ico` 不計入 429 速率限制；中文下載檔名 RFC 5987 編碼；一鍵複製失敗自動降級提示；支援 chunked 上傳與斷線驗完整性。
+  - 剪貼簿圖片：取得 DIB 後立刻釋放 `OpenClipboard` 再於鎖外轉 PNG，修復 `BI_BITFIELDS` 紅藍反色與下溢 panic。
+- **即時字幕與歌詞**：修復 30 秒靜音斷線、`stop()` 立即取消接收不再卡 30 秒、拖曳座標同步回記憶體、運行中切換語言即生效、多組 `key=` 完整遮罩不外洩、歌詞橋接依 `Content-Length` 讀完完整 Body 並於 `stop()` 清空 `in_flight_key`。
+- **智慧省電／更新守護／安裝統一**：手動切換 EPP 不再被自動省電 1 秒覆蓋、關閉自動省電絕不短路漏還原降權程序；`veyntic-guard` 真正支援 3 次早期閃退自動回滾與每次更新覆寫 `v3-prev` 備份；`install.rs` 統一 `Veyntic.exe`／`Veyntic.lnk`、修復含空白無引號啟動路徑與停用自啟動殘留。
 
-- Windows 11 Build `26100+`（`ShellHost.exe`）原生右下角通知橫幅隱藏、LocalSend 裝置列一鍵「傳文字」、獨立「搜尋」區塊島嶼、LocalSend 自動帶入電腦名稱 `Veyntic (<電腦名稱>)`。
+### 3. 邊界與體驗修補（P2）
+- 縮放 `size > 100%` 浮動面板高度單位換算與 `Win+N` 保留右側時鐘開啟位置。
+- 底緣 `Seam` 支援 `BehindWindow` 非置頂降級且於桌面（`Win+D`）正確隱藏；例外規則支援混合大小寫 `.Exe` 與跨螢幕退讓，清空規則立即關閉 `wins::FOLLOW`。
+- 膠囊通知毫秒到期邊界必清、背景通知遵守請勿打擾／專注／遊戲中、更新鈕防重入、系統匣自身圖示快取與關閉面板自動清空未送出 API Key 草稿。
+
+---
 
 - 跨裝置快傳雙向文字傳送（手機傳文字自動複製剪貼簿＋LocalSend 裝置清單一鍵「傳文字」）。
 - 右側時鐘點擊就地從右側展開首頁／行事曆（不再從左側跳出）、外觀頁一鍵開啟 Windows 透明效果、獨立「搜尋」圓角膠囊島嶼、LocalSend 自動帶入電腦名稱 `Veyntic (<電腦名稱>)`。

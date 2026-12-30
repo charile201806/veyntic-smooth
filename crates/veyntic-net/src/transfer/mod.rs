@@ -8,6 +8,8 @@ pub mod qrcode;
 pub mod webdrop;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 pub use clipboard_media::{
     dib_to_rgba, encode_rgba_to_png, read_clipboard_image_png, read_clipboard_text,
@@ -93,7 +95,7 @@ pub struct TransferSnapshot {
 pub struct TransferManager {
     config: TransferConfig,
     webdrop: Option<WebDropServer>,
-    localsend: Option<LocalSendService>,
+    localsend: Option<Arc<LocalSendService>>,
 }
 
 impl Default for TransferManager {
@@ -115,6 +117,11 @@ impl TransferManager {
     /// 是否正在運行
     pub fn is_running(&self) -> bool {
         self.webdrop.is_some() || self.localsend.is_some()
+    }
+
+    /// 取得 LocalSend 服務的共享控制碼（供外部在釋放外層鎖後於背景執行緒傳檔或傳文字）
+    pub fn localsend_handle(&self) -> Option<Arc<LocalSendService>> {
+        self.localsend.clone()
     }
 
     /// 啟動 Web Drop 與 LocalSend v2 服務
@@ -144,7 +151,7 @@ impl TransferManager {
         }
 
         self.webdrop = Some(wd);
-        self.localsend = ls;
+        self.localsend = ls.map(Arc::new);
         Ok(self.snapshot())
     }
 
@@ -153,12 +160,12 @@ impl TransferManager {
         if let Some(mut wd) = self.webdrop.take() {
             wd.stop();
         }
-        if let Some(mut ls) = self.localsend.take() {
+        if let Some(ls) = self.localsend.take() {
             ls.stop();
         }
     }
 
-    /// 更新設定（如收檔資料夾、裝置顯示名稱與 HEIC 自動轉 JPG 選項）
+    /// 更新設定（如收檔資料夾、裝置顯示名稱、自動接受與 HEIC 自動轉 JPG 選項）
     pub fn update_config(&mut self, config: TransferConfig) {
         if let Some(ref wd) = self.webdrop {
             wd.set_device_name(config.device_name.clone());
@@ -168,6 +175,7 @@ impl TransferManager {
         if let Some(ref ls) = self.localsend {
             ls.set_device_name(config.device_name.clone());
             ls.set_receive_dir(config.receive_dir.clone());
+            ls.set_auto_accept(config.localsend_auto_accept);
             ls.set_convert_heic_to_jpg(config.convert_heic_to_jpg);
         }
         self.config = config;
@@ -343,12 +351,17 @@ impl TransferManager {
             did_any = true;
         }
         if let Some(fp) = peer_fingerprint {
+            static CLIP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = CLIP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
             let temp_png = std::env::temp_dir().join(format!(
-                "veyntic_clip_{}.png",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
+                "veyntic_clip_{}_{}_{}.png",
+                std::process::id(),
+                ts,
+                seq
             ));
             std::fs::write(&temp_png, &png_bytes)
                 .map_err(|e| format!("建立暫存圖片失敗：{}", e))?;
@@ -389,7 +402,7 @@ mod tests {
     #[test]
     fn localsend_updates_device_name_live() {
         let dir = std::env::temp_dir().join("veyntic_ls_rename_test");
-        let mut ls = LocalSendService::start(0, String::new(), dir, false, false).unwrap();
+        let ls = LocalSendService::start(0, String::new(), dir, false, false).unwrap();
         ls.set_device_name("工作用筆電".to_string());
         // 清空時應自動回復為系統電腦預設名稱
         ls.set_device_name("   ".to_string());

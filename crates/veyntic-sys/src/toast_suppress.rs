@@ -6,26 +6,37 @@
 //! - 關閉開關或程式退出（`Drop`）時立即解除 Hook 並結束訊息迴圈執行緒，系統零殘留。
 
 use crate::window_rules::query_process_exe_name;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use windows::Win32::Foundation::HWND;
+use std::time::Duration;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetClassNameW, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, PostThreadMessageW, SetWindowPos, ShowWindow, TranslateMessage,
-    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, MSG, OBJID_WINDOW,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+    DispatchMessageW, GetClassNameW, GetMessageW, GetSystemMetrics, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, PeekMessageW,
+    PostThreadMessageW, SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_NAMECHANGE,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, MSG, OBJID_WINDOW, PM_NOREMOVE, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
 };
+
+/// 紀錄所有曾經被本模組隱藏／移出螢幕的原生通知視窗 HWND 與其原始螢幕座標，
+/// 以便在停用或程式結束（`stop()` / `Drop`）時完整解除 `DWMWA_CLOAK` 並歸位。
+static HIDDEN_TOASTS: OnceLock<Mutex<HashMap<isize, RECT>>> = OnceLock::new();
+
+fn hidden_toasts() -> &'static Mutex<HashMap<isize, RECT>> {
+    HIDDEN_TOASTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// 判斷視窗是否為 Windows 原生右下角通知橫幅（純邏輯，利於單元測試）
 /// - 支援舊版 Windows 10/11 的 `ShellExperienceHost.exe`，以及 Windows 11 24H2/25H2/26H1（Build 26100+）改名後的 `ShellHost.exe`。
-/// - 嚴格排除「通知中心／快速設定／開始選單」等非橫幅系統面板。
+/// - 對 `Windows.UI.Core.CoreWindow` 採精準標題比對，嚴格排除「通知中心／快速設定／控制中心／通知區域」等系統面板。
 pub fn is_native_toast_banner(exe_name: &str, class_name: &str, title: &str) -> bool {
     let exe = exe_name.trim();
     if !exe.eq_ignore_ascii_case("ShellExperienceHost.exe")
@@ -44,13 +55,45 @@ pub fn is_native_toast_banner(exe_name: &str, class_name: &str, title: &str) -> 
         return false;
     }
     let lower = t.to_ascii_lowercase();
-    if lower.contains("notification center") || t.contains("通知中心") {
+    // 嚴格排除系統面板（通知中心、快速設定、控制中心、通知區域等），絕不誤殺
+    if lower.contains("notification center")
+        || lower.contains("notification area")
+        || lower.contains("quick settings")
+        || lower.contains("control center")
+        || t.contains("通知中心")
+        || t.contains("快速設定")
+        || t.contains("控制中心")
+        || t.contains("通知區域")
+    {
         return false;
     }
-    lower.contains("new notification")
+    lower == "new notification"
+        || lower == "new notifications"
+        || t.eq_ignore_ascii_case("notification")
+        || lower.contains("new notification")
         || lower.contains("toast")
         || t.contains("新通知")
-        || t.contains("通知")
+        || t == "通知"
+}
+
+/// 檢查無標題的 `ShellHost.exe` + `Xaml_WindowedPopupClass` 彈窗是否符合主螢幕右下角 Toast 橫幅幾何特徵：
+/// - 位置須位於主螢幕右下角 480×360 區域內；
+/// - 尺寸須符合 Toast 橫幅範圍（寬 240..=460、高 60..=260），避免誤殺其他系統彈窗。
+pub fn is_shellhost_toast_popup_rect(rect: &RECT, screen_w: i32, screen_h: i32) -> bool {
+    if screen_w <= 0 || screen_h <= 0 {
+        return false;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if !(240..=460).contains(&w) || !(60..=260).contains(&h) {
+        return false;
+    }
+    let region_left = (screen_w - 480).max(0);
+    let region_top = (screen_h - 360).max(0);
+    rect.left >= region_left
+        && rect.top >= region_top
+        && rect.right <= screen_w + 8
+        && rect.bottom <= screen_h + 8
 }
 
 /// 非破壞性 Windows 原生通知橫幅隱藏控制器
@@ -58,6 +101,7 @@ pub fn is_native_toast_banner(exe_name: &str, class_name: &str, title: &str) -> 
 pub struct ToastSuppressor {
     enabled: Arc<AtomicBool>,
     worker_tid: Arc<AtomicU32>,
+    queue_ready: Arc<(Mutex<bool>, Condvar)>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -73,6 +117,7 @@ impl ToastSuppressor {
         Self {
             enabled: Arc::new(AtomicBool::new(false)),
             worker_tid: Arc::new(AtomicU32::new(0)),
+            queue_ready: Arc::new((Mutex::new(false), Condvar::new())),
             worker: None,
         }
     }
@@ -84,7 +129,7 @@ impl ToastSuppressor {
 
     /// 開啟或關閉隱藏原生通知橫幅。
     /// - 開啟時按需啟動背景訊息迴圈執行緒並掛載 `SetWinEventHook(EVENT_OBJECT_SHOW)`。
-    /// - 關閉時立即發送 `WM_QUIT`、解除 Hook 並回收執行緒，零系統殘留。
+    /// - 關閉時立即等待訊息佇列就緒後發送 `WM_QUIT`、解除 Hook、回收執行緒並還原曾隱藏的通知視窗。
     pub fn set_enabled(&mut self, enable: bool) {
         if enable {
             if self.worker.is_some() {
@@ -92,11 +137,19 @@ impl ToastSuppressor {
                 return;
             }
             self.enabled.store(true, Ordering::SeqCst);
+            self.worker_tid.store(0, Ordering::SeqCst);
+            {
+                let (lock, _) = &*self.queue_ready;
+                if let Ok(mut ready) = lock.lock() {
+                    *ready = false;
+                }
+            }
             let flag = Arc::clone(&self.enabled);
             let tid_slot = Arc::clone(&self.worker_tid);
+            let queue_ready = Arc::clone(&self.queue_ready);
             let handle = thread::Builder::new()
                 .name("veyntic-toast-suppress".to_string())
-                .spawn(move || run_hook_loop(flag, tid_slot))
+                .spawn(move || run_hook_loop(flag, tid_slot, queue_ready))
                 .ok();
             self.worker = handle;
         } else {
@@ -104,18 +157,38 @@ impl ToastSuppressor {
         }
     }
 
-    /// 立即停用並解除 WinEventHook
+    /// 立即停用並解除 WinEventHook，並還原所有曾隱藏的通知視窗
     pub fn stop(&mut self) {
         self.enabled.store(false, Ordering::SeqCst);
-        let tid = self.worker_tid.swap(0, Ordering::SeqCst);
-        if tid != 0 {
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_QUIT, Default::default(), Default::default());
-            }
-        }
         if let Some(handle) = self.worker.take() {
+            // 等待工作執行緒建立訊息佇列並寫入 TID（最多 500ms），確保 WM_QUIT 必定送達絕不死鎖
+            {
+                let (lock, cvar) = &*self.queue_ready;
+                if let Ok(guard) = lock.lock() {
+                    let _ = cvar.wait_timeout_while(
+                        guard,
+                        Duration::from_millis(500),
+                        |ready| !*ready,
+                    );
+                }
+            }
+            let tid = self.worker_tid.swap(0, Ordering::SeqCst);
+            if tid != 0 {
+                unsafe {
+                    let _ = PostThreadMessageW(
+                        tid,
+                        WM_QUIT,
+                        Default::default(),
+                        Default::default(),
+                    );
+                }
+            }
             let _ = handle.join();
+        } else {
+            self.worker_tid.store(0, Ordering::SeqCst);
         }
+        // 解除 Hook 並確認工作執行緒已結束後，逐一還原曾隱藏的通知視窗
+        restore_hidden_toasts();
     }
 }
 
@@ -125,10 +198,65 @@ impl Drop for ToastSuppressor {
     }
 }
 
-fn run_hook_loop(enabled: Arc<AtomicBool>, tid_slot: Arc<AtomicU32>) {
+/// 解除所有曾隱藏視窗的 `DWMWA_CLOAK` 並將有效原始座標歸位（不強制 `SW_SHOW`，讓下次系統發通知時正常顯示）
+fn restore_hidden_toasts() {
+    let entries: Vec<(isize, RECT)> = match hidden_toasts().lock() {
+        Ok(mut map) => map.drain().collect(),
+        Err(poisoned) => poisoned.into_inner().drain().collect(),
+    };
+    if entries.is_empty() {
+        return;
+    }
     unsafe {
+        let uncloak: u32 = 0;
+        for (raw_hwnd, orig) in entries {
+            let hwnd = HWND(raw_hwnd as *mut c_void);
+            if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+                continue;
+            }
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&uncloak as *const u32).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            );
+            if orig.left > -10000 && orig.top > -10000 {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    orig.left,
+                    orig.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+fn signal_queue_ready(queue_ready: &(Mutex<bool>, Condvar)) {
+    let (lock, cvar) = queue_ready;
+    if let Ok(mut ready) = lock.lock() {
+        *ready = true;
+        cvar.notify_all();
+    }
+}
+
+fn run_hook_loop(
+    enabled: Arc<AtomicBool>,
+    tid_slot: Arc<AtomicU32>,
+    queue_ready: Arc<(Mutex<bool>, Condvar)>,
+) {
+    unsafe {
+        // 寫入 TID 前先呼叫 PeekMessageW 強制建立執行緒訊息佇列，防止 PostThreadMessageW(WM_QUIT) 遺失導致死鎖
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+
         let tid = GetCurrentThreadId();
         tid_slot.store(tid, Ordering::SeqCst);
+        signal_queue_ready(&queue_ready);
+
         if !enabled.load(Ordering::SeqCst) {
             tid_slot.store(0, Ordering::SeqCst);
             return;
@@ -137,19 +265,44 @@ fn run_hook_loop(enabled: Arc<AtomicBool>, tid_slot: Arc<AtomicU32>) {
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         // 同時監聽 SHOW、NAMECHANGE 與 UNCLOAKED：Windows 11 24H2+ 的 ShellHost.exe 通知視窗常採預建後取消隱藏（UNCLOAKED）方式彈出
         let hooks = [
-            SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_object_show), 0, 0, flags),
-            SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(on_object_show), 0, 0, flags),
-            SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_object_show), 0, 0, flags),
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_SHOW,
+                None,
+                Some(on_object_show),
+                0,
+                0,
+                flags,
+            ),
+            SetWinEventHook(
+                EVENT_OBJECT_NAMECHANGE,
+                EVENT_OBJECT_NAMECHANGE,
+                None,
+                Some(on_object_show),
+                0,
+                0,
+                flags,
+            ),
+            SetWinEventHook(
+                EVENT_OBJECT_UNCLOAKED,
+                EVENT_OBJECT_UNCLOAKED,
+                None,
+                Some(on_object_show),
+                0,
+                0,
+                flags,
+            ),
         ];
         if hooks.iter().all(|h| h.is_invalid()) {
             tid_slot.store(0, Ordering::SeqCst);
             return;
         }
 
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        if enabled.load(Ordering::SeqCst) {
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
         for hook in hooks {
@@ -179,10 +332,6 @@ unsafe extern "system" fn on_object_show(
     {
         return;
     }
-    let title = query_window_title(hwnd);
-    if title.is_empty() {
-        return;
-    }
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     if pid == 0 {
@@ -191,7 +340,50 @@ unsafe extern "system" fn on_object_show(
     let Some(exe_name) = query_process_exe_name(pid) else {
         return;
     };
-    if is_native_toast_banner(&exe_name, &class_name, &title) {
+    let title = query_window_title(hwnd);
+    let mut orig_rect = RECT::default();
+    let got_rect = GetWindowRect(hwnd, &mut orig_rect).is_ok();
+
+    let is_toast = if is_native_toast_banner(&exe_name, &class_name, &title) {
+        true
+    } else if title.is_empty()
+        && exe_name.eq_ignore_ascii_case("ShellHost.exe")
+        && class_name.eq_ignore_ascii_case("Xaml_WindowedPopupClass")
+    {
+        // Windows 11 24H2+ 無標題 Xaml_WindowedPopupClass：額外驗證主螢幕右下角 480×360 位置與橫幅尺寸
+        if got_rect {
+            let screen_w = GetSystemMetrics(SM_CXSCREEN);
+            let screen_h = GetSystemMetrics(SM_CYSCREEN);
+            is_shellhost_toast_popup_rect(&orig_rect, screen_w, screen_h)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if is_toast {
+        // 隱藏前先記錄原始座標（僅在未移出螢幕外 left > -10000 時記錄，避免覆蓋成 -32000）
+        let key = hwnd.0 as isize;
+        if let Ok(mut map) = hidden_toasts().lock() {
+            if got_rect && orig_rect.left > -10000 {
+                map.entry(key)
+                    .and_modify(|existing| {
+                        if existing.left <= -10000 {
+                            *existing = orig_rect;
+                        }
+                    })
+                    .or_insert(orig_rect);
+            } else {
+                map.entry(key).or_insert(RECT {
+                    left: -32000,
+                    top: -32000,
+                    right: -32000,
+                    bottom: -32000,
+                });
+            }
+        }
+
         let cloak: u32 = 1;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -246,9 +438,24 @@ mod tests {
             "New notification"
         ));
         assert!(is_native_toast_banner(
+            "ShellExperienceHost.exe",
+            "Windows.UI.Core.CoreWindow",
+            "New notifications"
+        ));
+        assert!(is_native_toast_banner(
+            "ShellExperienceHost.exe",
+            "Windows.UI.Core.CoreWindow",
+            "Notification"
+        ));
+        assert!(is_native_toast_banner(
             "shellexperiencehost.exe",
             "Windows.UI.Core.CoreWindow",
             "新通知"
+        ));
+        assert!(is_native_toast_banner(
+            "ShellHost.exe",
+            "Windows.UI.Core.CoreWindow",
+            "通知"
         ));
         // Windows 11 24H2/25H2/26H1（Build 26100+）使用 ShellHost.exe
         assert!(is_native_toast_banner(
@@ -261,12 +468,26 @@ mod tests {
             "Xaml_WindowedPopupClass",
             "New notification"
         ));
-        // 不得隱藏「通知中心」本身
-        assert!(!is_native_toast_banner(
-            "ShellHost.exe",
-            "Windows.UI.Core.CoreWindow",
-            "通知中心"
-        ));
+        // 嚴格排除通知中心、快速設定、控制中心、通知區域等系統面板
+        for excluded in [
+            "通知中心",
+            "Notification Center",
+            "快速設定",
+            "Quick Settings",
+            "控制中心",
+            "Control Center",
+            "通知區域",
+            "通知設定",
+        ] {
+            assert!(
+                !is_native_toast_banner(
+                    "ShellHost.exe",
+                    "Windows.UI.Core.CoreWindow",
+                    excluded
+                ),
+                "不應誤殺系統面板：{excluded}"
+            );
+        }
         // 必須忽略一般程式與其他 ShellExperienceHost 視窗（如音量／開始選單）
         assert!(!is_native_toast_banner(
             "ShellExperienceHost.exe",
@@ -283,6 +504,36 @@ mod tests {
             "Shell_TrayWnd",
             "New notification"
         ));
+    }
+
+    #[test]
+    fn shellhost_empty_title_popup_requires_bottom_right_toast_geometry() {
+        // 1920x1080 主螢幕右下角標準 Toast 橫幅（364x110）
+        let toast = RECT {
+            left: 1540,
+            top: 910,
+            right: 1904,
+            bottom: 1020,
+        };
+        assert!(is_shellhost_toast_popup_rect(&toast, 1920, 1080));
+
+        // 位於螢幕中央的正常彈窗不得誤殺
+        let center_popup = RECT {
+            left: 780,
+            top: 480,
+            right: 1144,
+            bottom: 590,
+        };
+        assert!(!is_shellhost_toast_popup_rect(&center_popup, 1920, 1080));
+
+        // 右下角過大的面板（如快速設定 380x420）不得誤殺
+        let quick_settings = RECT {
+            left: 1530,
+            top: 620,
+            right: 1910,
+            bottom: 1040,
+        };
+        assert!(!is_shellhost_toast_popup_rect(&quick_settings, 1920, 1080));
     }
 
     #[test]

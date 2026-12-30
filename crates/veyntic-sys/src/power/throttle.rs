@@ -265,13 +265,16 @@ pub fn restore_priority_record(rec: &UndoRecord) -> Result<(), String> {
             return Ok(());
         };
         let current = GetPriorityClass(handle);
-        if current == rec.new_value {
-            let _ = SetPriorityClass(
+        let set_res = if current == rec.new_value {
+            SetPriorityClass(
                 handle,
                 windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(rec.old_value),
-            );
-        }
+            )
+        } else {
+            Ok(())
+        };
         let _ = CloseHandle(handle);
+        set_res.map_err(|e| format!("還原程序 PID {pid} 優先權失敗：{e}"))?;
     }
     Ok(())
 }

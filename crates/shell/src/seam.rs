@@ -87,39 +87,61 @@ impl Seam {
         }
     }
 
-    /// 將遮色層維持在指定視窗後方或最上層（確保絕不遮擋 Veyntic 工作列與感應帶）。
-    pub fn stack_below(&self, anchor: isize) {
+    /// 將遮色層維持在指定視窗後方（支援 `BehindWindow` 非置頂退讓模式，絕不壓在例外軟體或工作列上方）。
+    pub fn stack_below(&self, anchor: isize, behind_guest: bool) {
         if !self.visible {
             return;
         }
         unsafe {
             let h = HWND(self.hwnd as _);
-            let after = if anchor != 0 && IsWindowVisible(HWND(anchor as _)).as_bool() {
-                HWND(anchor as _)
+            let anchor_vis = anchor != 0 && IsWindowVisible(HWND(anchor as _)).as_bool();
+            if behind_guest {
+                // Topmost 視窗不能直接排到 Non-topmost 視窗之後，需先降級為 HWND_NOTOPMOST
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+                if anchor_vis {
+                    let _ = SetWindowPos(
+                        h,
+                        Some(HWND(anchor as _)),
+                        self.x,
+                        self.y,
+                        self.w,
+                        SEAM_HEIGHT,
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                }
             } else {
-                HWND_TOPMOST
-            };
-            let _ = SetWindowPos(
-                h,
-                Some(after),
-                self.x,
-                self.y,
-                self.w,
-                SEAM_HEIGHT,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            );
+                let after = if anchor_vis { HWND(anchor as _) } else { HWND_TOPMOST };
+                let _ = SetWindowPos(
+                    h,
+                    Some(after),
+                    self.x,
+                    self.y,
+                    self.w,
+                    SEAM_HEIGHT,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
         }
     }
 
     /// 依目前螢幕狀態更新底緣 2px 遮色層。
     /// `anchor` 為 Veyntic `show` 或 `input` 視窗，確保遮色層一律位於工作列下方。
-    pub fn sync(&mut self, active: bool, force: bool, anchor: isize) {
+    pub fn sync(&mut self, active: bool, force: bool, anchor: isize, behind_guest: bool) {
         if !active {
             self.hide();
             return;
         }
         let now = Instant::now();
         if self.visible && !force && self.last_at.is_some_and(|t| now.duration_since(t) < MIN_REFRESH) {
+            self.stack_below(anchor, behind_guest);
             return;
         }
         self.last_at = Some(now);
@@ -128,6 +150,8 @@ impl Seam {
             return;
         };
         if self.visible && self.last_row == row {
+            // 即使像素未變仍同步 Z-order，避免工作列顯隱或切換退讓模式後被遮色層誤蓋
+            self.stack_below(anchor, behind_guest);
             return;
         }
         if present_seam(HWND(self.hwnd as _), self.x, self.y, self.w, &row) {
@@ -136,7 +160,7 @@ impl Seam {
                 self.visible = true;
                 crate::win::visible(self.hwnd, true);
             }
-            self.stack_below(anchor);
+            self.stack_below(anchor, behind_guest);
         }
     }
 }

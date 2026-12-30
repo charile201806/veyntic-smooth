@@ -6,25 +6,111 @@
 //! - `--mode=restore-taskbar`：強制還原 Windows 原生工作列
 
 use std::env;
+use std::ffi::c_void;
+use std::mem::size_of;
 use std::path::PathBuf;
 use veyntic_guard::{
     execute_rollback, execute_upgrade, load_boot_state, nexora_data_root, RollbackPlan, UpgradePlan,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, ShowWindow, SW_SHOW};
-use windows_core::w;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_DEFAULT,
+};
+use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_SETSTATE, APPBARDATA};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetPropW, GetWindowLongPtrW, RemovePropW,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, LWA_ALPHA, SW_SHOW,
+    WS_EX_LAYERED,
+};
+use windows_core::{w, BOOL, PCWSTR};
 
-/// 緊急還原 Windows 原生工作列（可獨立呼叫 --restore-taskbar，或在 rollback 時順帶執行）
+/// Veyntic Smooth 隱藏原生工作列時所標記之視窗屬性名稱與原本分層狀態值
+const SMOOTH_CLEAR_PROP: PCWSTR = w!("Smooth.Clear");
+const WAS_LAYERED: isize = 2;
+
+/// 緊急還原 Windows 原生工作列（可獨立呼叫 --restore-taskbar，或在 rollback 時順帶執行）：
+/// 1. 透過 `EnumWindows` 找出所有 `Shell_TrayWnd` 與 `Shell_SecondaryTrayWnd`（支援 3 螢幕以上多副螢幕）；
+/// 2. 逐一解除 `DWMWA_CLOAK`、恢復 `DWMWA_BORDER_COLOR = DWMWA_COLOR_DEFAULT`、還原 `WS_EX_LAYERED` 與完全不透明、移除殘留屬性並呼叫 `ShowWindow(SW_SHOW)`；
+/// 3. 透過 `SHAppBarMessage(ABM_SETSTATE, 0)` 解除強制自動隱藏。
 fn restore_native_windows_taskbar() {
-    unsafe {
-        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-            if !tray.is_invalid() {
-                let _ = ShowWindow(tray, SW_SHOW);
+    struct TrayCollector {
+        bars: Vec<(HWND, bool)>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let collector = &mut *(lparam.0 as *mut TrayCollector);
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if cls == "Shell_TrayWnd" {
+                collector.bars.push((hwnd, true));
+            } else if cls == "Shell_SecondaryTrayWnd" {
+                collector.bars.push((hwnd, false));
             }
         }
-        if let Ok(sec) = FindWindowW(w!("Shell_SecondaryTrayWnd"), None) {
-            if !sec.is_invalid() {
-                let _ = ShowWindow(sec, SW_SHOW);
+        BOOL(1)
+    }
+
+    let mut collector = TrayCollector { bars: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut collector as *mut TrayCollector as isize),
+        );
+
+        let uncloak = BOOL(0);
+        let default_border: u32 = DWMWA_COLOR_DEFAULT;
+        let mut primary_tray: Option<HWND> = None;
+
+        for (hwnd, is_primary) in collector.bars {
+            if hwnd.is_invalid() {
+                continue;
             }
+            if is_primary && primary_tray.is_none() {
+                primary_tray = Some(hwnd);
+            }
+
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&default_border as *const u32).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&uncloak as *const BOOL).cast::<c_void>(),
+                size_of::<BOOL>() as u32,
+            );
+
+            let was = GetPropW(hwnd, SMOOTH_CLEAR_PROP).0 as isize;
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (ex_style & WS_EX_LAYERED.0 as isize) != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                if was != WAS_LAYERED {
+                    SetWindowLongPtrW(
+                        hwnd,
+                        GWL_EXSTYLE,
+                        ex_style & !(WS_EX_LAYERED.0 as isize),
+                    );
+                }
+            }
+            if was != 0 {
+                let _ = RemovePropW(hwnd, SMOOTH_CLEAR_PROP);
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+
+        // 解除原生工作列強制自動隱藏狀態（ABS_AUTOHIDE -> 0）
+        if let Some(tray) = primary_tray {
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: tray,
+                lParam: LPARAM(0),
+                ..Default::default()
+            };
+            SHAppBarMessage(ABM_SETSTATE, &mut abd);
         }
     }
 }

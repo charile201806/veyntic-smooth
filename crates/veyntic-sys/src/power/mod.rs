@@ -108,22 +108,39 @@ impl SmartPowerController {
     }
 
     /// 一鍵開啟／關閉自動省電（電池自動 EPP 微調 ＋ 防誤傷自動背景程序降權）
+    /// 不使用 `?` 短路，確保任一邊失敗時另一邊仍能完成切換或還原，並彙整所有錯誤訊息。
     pub fn set_one_click_auto(&mut self, enabled: bool) -> Result<(), String> {
-        self.set_auto_epp(enabled)?;
-        self.set_auto_bg_throttle(enabled)?;
-        self.last_message = if enabled {
-            "已開啟一鍵自動省電（不改亮度與更新率，已保護音訊／通話／瀏覽器）".to_string()
+        let mut errors = Vec::new();
+        if let Err(e) = self.set_auto_epp(enabled) {
+            errors.push(e);
+        }
+        if let Err(e) = self.set_auto_bg_throttle(enabled) {
+            errors.push(e);
+        }
+        if errors.is_empty() {
+            self.last_message = if enabled {
+                "已開啟一鍵自動省電（不改亮度與更新率，已保護音訊／通話／瀏覽器）".to_string()
+            } else {
+                "已關閉自動省電並還原系統設定".to_string()
+            };
+            Ok(())
         } else {
-            "已關閉自動省電並還原系統設定".to_string()
-        };
-        Ok(())
+            let joined = errors.join("；");
+            self.last_message = format!("部分省電切換／還原項目未完成：{joined}");
+            Err(joined)
+        }
     }
 
     /// 開啟或關閉電池低負載自動 EPP 微調
     pub fn set_auto_epp(&mut self, enabled: bool) -> Result<(), String> {
+        let was_enabled = self.auto_epp_enabled;
         self.auto_epp_enabled = enabled;
         self.epp_policy.reset();
         if !enabled {
+            self.restore_kind(UndoKind::Epp)?;
+            self.profile = EppProfile::Balanced;
+        } else if !was_enabled && self.profile != EppProfile::Balanced {
+            // 由手動 EPP 模式重新切回自動電池 EPP 前，先還原手動套用的 EPP 值
             self.restore_kind(UndoKind::Epp)?;
             self.profile = EppProfile::Balanced;
         }
@@ -141,7 +158,11 @@ impl SmartPowerController {
     }
 
     /// 手動切換處理器 EPP 三段模式（節能／平衡／效能），絕不切換電源計畫。
+    /// 手動指定段位會與電池自動 EPP 互斥（停用 `auto_epp_enabled`），避免 1 秒後被自動輪詢覆蓋回平衡。
     pub fn set_epp_profile(&mut self, profile: EppProfile) -> Result<(), String> {
+        self.auto_epp_enabled = false;
+        self.epp_policy.reset();
+
         // 先還原先前 EPP 修改再套用新值
         self.restore_kind(UndoKind::Epp)?;
 
@@ -374,5 +395,34 @@ mod tests {
         assert_eq!(st.recovered_stale_count, 1);
         assert_eq!(st.active_undo_count, 0);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn manual_epp_profile_disables_auto_epp_override() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("veyntic-manual-epp-{nanos}.json"));
+
+        let mut ctrl = SmartPowerController::with_undo_path(path.clone());
+        ctrl.set_auto_epp(true).unwrap();
+        assert!(ctrl.auto_epp_enabled);
+
+        // 手動設定為平衡（不依賴實體電源計畫）應立即停用自動 EPP，避免後續輪詢覆蓋
+        ctrl.set_epp_profile(EppProfile::Balanced).unwrap();
+        assert!(!ctrl.auto_epp_enabled);
+
+        // 重新開啟自動 EPP 才交回自動控制
+        ctrl.set_auto_epp(true).unwrap();
+        assert!(ctrl.auto_epp_enabled);
+
+        // 一鍵關閉應同時停用兩項自動開關
+        ctrl.auto_bg_throttle_enabled = true;
+        ctrl.set_one_click_auto(false).unwrap();
+        assert!(!ctrl.auto_epp_enabled);
+        assert!(!ctrl.auto_bg_throttle_enabled);
+
+        let _ = std::fs::remove_file(path);
     }
 }

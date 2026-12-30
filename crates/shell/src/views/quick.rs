@@ -43,13 +43,18 @@ pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
 
 /// 在「背景執行中」區塊首位顯示 Veyntic 自身圖示：左鍵開啟設定、右鍵開啟工作列選單。
 fn veyntic_tray_icon(ui: &mut Ui, q: Rect) {
+    static OWN_ICON: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let tip = format!("{} v{}（左鍵設定 · 右鍵選單）", smooth_core::APP, env!("CARGO_PKG_VERSION"));
     let s = ui.spot(q, &tip, 11.0, Act::Open(What::Settings(Page::General)));
     s.alt = Act::Open(What::Menu(Menu::Bar));
     s.tip = Some(tip);
-    let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    if !exe.is_empty() && smooth_platform::apps::has_icon(&exe) {
-        ui.picture(&IconRef::App(exe), q.center(20.0, 20.0));
+    // 快取自身執行檔路徑與圖示檢查結果，避免每次拖動滑桿重繪都在主執行緒同步呼叫 ExtractIconExW
+    let icon_exe = OWN_ICON.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?.to_string_lossy().into_owned();
+        (!exe.is_empty() && smooth_platform::apps::has_icon(&exe)).then_some(exe)
+    });
+    if let Some(exe) = icon_exe {
+        ui.picture(&IconRef::App(exe.clone()), q.center(20.0, 20.0));
     } else {
         super::welcome::mark(ui, q.center(20.0, 20.0));
     }

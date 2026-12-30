@@ -10,7 +10,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
-use windows::core::{w, Error, HSTRING};
+use windows::core::{Error, HSTRING};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
@@ -22,7 +22,8 @@ type Done = windows::core::Result<()>;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's switch for it.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
+const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Veyntic";
+const LEGACY_REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
 
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
@@ -39,11 +40,18 @@ fn startup_disabled(name: &str) -> bool {
 
 fn unquote_reg_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.split_once('"').map(|(p, _)| p))
-        .unwrap_or_else(|| trimmed.split_whitespace().next().unwrap_or(trimmed));
-    PathBuf::from(inner)
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.split_once('"').map(|(p, _)| p)) {
+        return PathBuf::from(inner);
+    }
+    // 處理未加雙引號但路徑含空白（例如 C:\Program Files\Veyntic\Veyntic.exe --arg），以 .exe 邊界擷取完整路徑
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find(".exe") {
+        let end = pos + 4;
+        if end == trimmed.len() || trimmed.as_bytes()[end].is_ascii_whitespace() {
+            return PathBuf::from(&trimmed[..end]);
+        }
+    }
+    PathBuf::from(trimmed.split_whitespace().next().unwrap_or(trimmed))
 }
 
 /// 啟動時自動遷移舊版 `Smooth` 開機自啟動登錄檔鍵值至 `Veyntic`，
@@ -58,13 +66,16 @@ pub fn migrate_autostart() {
     let has_legacy = util::reg_text(HKEY_CURRENT_USER, RUN, LEGACY_APP);
 
     match has_current {
-        Some(existing) if !startup_disabled(APP) => {
-            let recorded = unquote_reg_path(&existing);
-            // 若原本指向已搬移／不存在的舊路徑，或同資料夾從 smooth.exe 升級為 Veyntic.exe，自動修正
-            let same_dir = recorded.parent() == cur.parent();
-            if !recorded.is_file() || (same_dir && recorded != cur) {
-                let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &cur_cmd);
+        Some(existing) => {
+            if !startup_disabled(APP) {
+                let recorded = unquote_reg_path(&existing);
+                // 若原本指向已搬移／不存在的舊路徑，或同資料夾從 smooth.exe 升級為 Veyntic.exe，自動修正
+                let same_dir = recorded.parent() == cur.parent();
+                if !recorded.is_file() || (same_dir && recorded != cur) {
+                    let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &cur_cmd);
+                }
             }
+            // 無論工作管理員是否停用 Veyntic，只要已存在 Veyntic 鍵值就應清理殘留的舊版 Smooth 啟動項
             if has_legacy.is_some() {
                 util::reg_delete(HKEY_CURRENT_USER, RUN, LEGACY_APP);
                 util::reg_delete(HKEY_CURRENT_USER, APPROVED, LEGACY_APP);
@@ -78,7 +89,6 @@ pub fn migrate_autostart() {
                 util::reg_delete(HKEY_CURRENT_USER, APPROVED, LEGACY_APP);
             }
         }
-        _ => {}
     }
 }
 
@@ -101,9 +111,15 @@ fn folder(var: &str, rest: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(var).unwrap_or_default()).join(rest)
 }
 fn home() -> PathBuf {
+    folder("LOCALAPPDATA", r"Programs\Veyntic")
+}
+fn legacy_home() -> PathBuf {
     folder("LOCALAPPDATA", r"Programs\Smooth")
 }
 fn shortcut() -> PathBuf {
+    folder("APPDATA", r"Microsoft\Windows\Start Menu\Programs\Veyntic.lnk")
+}
+fn legacy_shortcut() -> PathBuf {
     folder("APPDATA", r"Microsoft\Windows\Start Menu\Programs\Smooth.lnk")
 }
 
@@ -121,7 +137,8 @@ fn stop(file: &Path) -> Done {
 
 /// Whether this is the installed copy, and not one that runs from where it was downloaded to.
 pub fn installed() -> bool {
-    exe() == home().join("smooth.exe")
+    let cur = exe();
+    cur == home().join("Veyntic.exe") || cur == legacy_home().join("smooth.exe")
 }
 /// Install from inside the running program. A second process does it, as this one has to leave for the installed copy.
 pub fn begin() -> Done {
@@ -131,14 +148,23 @@ pub fn begin() -> Done {
 pub fn install() -> Done {
     // Shortcuts are written by a COM object.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
-    let (from, to) = (exe(), home().join("smooth.exe"));
+    let (from, to) = (exe(), home().join("Veyntic.exe"));
     if from != to {
         stop(&to)?;
         std::fs::create_dir_all(home()).map_err(wrong)?;
         std::fs::copy(&from, &to).map_err(wrong)?;
+        // 同步複製更新守護程式（若同目錄存在）
+        if let Some(src_dir) = from.parent() {
+            let guard = src_dir.join("veyntic-guard.exe");
+            if guard.is_file() {
+                let _ = std::fs::copy(&guard, home().join("veyntic-guard.exe"));
+            }
+        }
     }
     let path = to.to_string_lossy();
     apps::write_link(&shortcut(), &path, "", tr("A shell for Windows 11"))?;
+    let _ = std::fs::remove_file(legacy_shortcut());
+    util::reg_delete_tree(HKEY_CURRENT_USER, LEGACY_REMOVE);
     let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
     for (k, v) in [
         ("DisplayName", APP),
@@ -165,13 +191,20 @@ pub fn install() -> Done {
 
 /// After an update: *Installed apps* in Windows should show the version that is there now.
 pub fn refresh() {
-    let to = home().join("smooth.exe");
-    if exe() != to || util::reg_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion").is_none() {
+    let cur = exe();
+    let (to, reg_key) = if cur == home().join("Veyntic.exe") {
+        (home().join("Veyntic.exe"), REMOVE)
+    } else if cur == legacy_home().join("smooth.exe") {
+        (legacy_home().join("smooth.exe"), LEGACY_REMOVE)
+    } else {
+        return;
+    };
+    if util::reg_text(HKEY_CURRENT_USER, reg_key, "DisplayVersion").is_none() {
         return;
     }
     let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
-    let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", env!("CARGO_PKG_VERSION"));
-    let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
+    let _ = util::reg_set_text(HKEY_CURRENT_USER, reg_key, "DisplayVersion", env!("CARGO_PKG_VERSION"));
+    let _ = util::reg_set_u32(HKEY_CURRENT_USER, reg_key, "EstimatedSize", size);
 }
 
 /// Undo all of it. Settings and lists are deleted only when the user says so.
@@ -180,9 +213,10 @@ pub fn uninstall() -> Done {
     if ask(tr("Remove Smooth from this computer?"), MB_YESNO | MB_ICONQUESTION) != IDYES {
         return Ok(());
     }
-    let to = home().join("smooth.exe");
-    call(Call::Quit);
-    std::thread::sleep(Duration::from_millis(1500));
+    let to = home().join("Veyntic.exe");
+    let legacy_to = legacy_home().join("smooth.exe");
+    let _ = stop(&to);
+    let _ = stop(&legacy_to);
     taskbar::restore();
     if claude_undo().is_ok() {
         // Both were only there to give the status line back.
@@ -192,24 +226,33 @@ pub fn uninstall() -> Done {
     }
     set_autostart(false)?;
     let _ = std::fs::remove_file(shortcut());
+    let _ = std::fs::remove_file(legacy_shortcut());
     crate::update::clean_beside(&to);
+    crate::update::clean_beside(&legacy_to);
     util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
+    util::reg_delete_tree(HKEY_CURRENT_USER, LEGACY_REMOVE);
     // A folder chosen by a variable may hold more than our files.
-    let ours = std::env::var_os("SMOOTH_HOME").is_none() && util::data_dir().exists();
+    let ext_dir = veyntic_ext::config::ext_data_dir();
+    let ours = std::env::var_os("SMOOTH_HOME").is_none() && (util::data_dir().exists() || ext_dir.exists());
     if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
         let _ = std::fs::remove_dir_all(util::data_dir());
+        let _ = std::fs::remove_dir_all(&ext_dir);
     } else if ours {
         smooth_core::store::forget(&util::data_dir());
     }
     ask(tr("Smooth has been removed."), MB_OK | MB_ICONINFORMATION);
-    if exe() == to {
+    let cur = exe();
+    if cur == to || cur == legacy_to {
+        let dir = cur.parent().map(Path::to_path_buf).unwrap_or_else(home);
         // A running program cannot delete itself, so a command does it a moment later:
         // this one file, and its folder if nothing else is in it.
-        let line = format!("/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & rmdir \"{}\"", to.display(), home().display());
+        let line = format!("/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & rmdir \"{}\"", cur.display(), dir.display());
         Command::new(util::system("cmd.exe")).raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
     } else {
         let _ = std::fs::remove_file(&to);
         let _ = std::fs::remove_dir(home());
+        let _ = std::fs::remove_file(&legacy_to);
+        let _ = std::fs::remove_dir(legacy_home());
     }
     Ok(())
 }
@@ -219,7 +262,7 @@ pub fn failed(e: &Error) {
         return eprintln!("{e}");
     }
     unsafe {
-        MessageBoxW(None, &HSTRING::from(e.message()), w!("Smooth"), MB_OK | MB_ICONERROR);
+        MessageBoxW(None, &HSTRING::from(e.message()), &HSTRING::from(APP), MB_OK | MB_ICONERROR);
     }
 }
 

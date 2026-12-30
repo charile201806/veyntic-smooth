@@ -50,7 +50,7 @@ unsafe fn read_clipboard_text_locked() -> Result<String, String> {
 
 /// 從系統剪貼簿讀取圖片（優先 `CF_DIBV5`，次選 `CF_DIB`）並編碼為標準 PNG 位元組
 pub fn read_clipboard_image_png() -> Result<Vec<u8>, String> {
-    unsafe {
+    let dib_bytes = unsafe {
         let format = if IsClipboardFormatAvailable(CF_DIBV5).is_ok() {
             CF_DIBV5
         } else if IsClipboardFormatAvailable(CF_DIB).is_ok() {
@@ -59,13 +59,17 @@ pub fn read_clipboard_image_png() -> Result<Vec<u8>, String> {
             return Err("剪貼簿中目前沒有圖片（請先截圖或複製圖片）。".to_string());
         };
         OpenClipboard(None).map_err(|_| "無法開啟系統剪貼簿，請稍後再試。".to_string())?;
-        let res = read_clipboard_dib_locked(format);
+        let res = read_clipboard_dib_bytes_locked(format);
+        // 複製完原始 DIB 位元組後立即關閉剪貼簿，避免轉換與 PNG 編碼期間長時間鎖死系統剪貼簿
         let _ = CloseClipboard();
-        res
-    }
+        res?
+    };
+
+    let (width, height, rgba) = dib_to_rgba(&dib_bytes)?;
+    Ok(encode_rgba_to_png(width, height, &rgba))
 }
 
-unsafe fn read_clipboard_dib_locked(format: u32) -> Result<Vec<u8>, String> {
+unsafe fn read_clipboard_dib_bytes_locked(format: u32) -> Result<Vec<u8>, String> {
     let handle = GetClipboardData(format).map_err(|_| "無法讀取剪貼簿圖片資料。".to_string())?;
     let hglobal = HGLOBAL(handle.0);
     let ptr = GlobalLock(hglobal) as *const u8;
@@ -75,12 +79,26 @@ unsafe fn read_clipboard_dib_locked(format: u32) -> Result<Vec<u8>, String> {
     let size = GlobalSize(hglobal);
     let dib_bytes = std::slice::from_raw_parts(ptr, size).to_vec();
     let _ = GlobalUnlock(hglobal);
-
-    let (width, height, rgba) = dib_to_rgba(&dib_bytes)?;
-    Ok(encode_rgba_to_png(width, height, &rgba))
+    Ok(dib_bytes)
 }
 
-/// 將 Windows `BITMAPINFOHEADER` / `BITMAPV5HEADER` DIB 轉換為由上而下的 RGBA 像素陣列
+fn extract_mask_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    let val = (pixel & mask) >> shift;
+    if max_val == 255 {
+        val as u8
+    } else if max_val == 0 {
+        0
+    } else {
+        ((val as u64 * 255) / (max_val as u64)) as u8
+    }
+}
+
+/// 將 Windows `BITMAPINFOHEADER` / `BITMAPV4HEADER` / `BITMAPV5HEADER` DIB 轉換為由上而下的 RGBA 像素陣列
 pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if dib.len() < 40 {
         return Err("剪貼簿 DIB 標頭不完整。".to_string());
@@ -95,6 +113,14 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let compression = read_u32_le(dib, 16);
     let clr_used = read_u32_le(dib, 32) as usize;
 
+    // 僅支援 BI_RGB (0) 與 BI_BITFIELDS (3)，拒絕 BI_JPEG (4)、BI_PNG (5) 與 RLE 壓縮格式
+    if compression != 0 && compression != 3 {
+        return Err(format!(
+            "不支援的剪貼簿 DIB 壓縮格式（compression={}）。",
+            compression
+        ));
+    }
+
     if width <= 0 || raw_height == 0 {
         return Err("剪貼簿圖片尺寸無效。".to_string());
     }
@@ -105,14 +131,33 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         return Err("剪貼簿圖片尺寸超過安全上限。".to_string());
     }
 
-    // BI_RGB = 0, BI_BITFIELDS = 3
+    // 解析 BI_BITFIELDS (3) 色彩遮罩（支援 40-byte 標頭後接 12-byte 遮罩，以及 V4/V5 內嵌遮罩）
+    let mut bitfield_masks: Option<(u32, u32, u32, u32)> = None;
     let mut pixel_offset = header_size;
-    if compression == 3 && header_size == 40 {
-        // BITMAPINFOHEADER 搭配 BI_BITFIELDS 時後方緊接 12 bytes 遮罩
-        pixel_offset = pixel_offset.saturating_add(12);
+    if compression == 3 {
+        if header_size == 40 {
+            if dib.len() < 52 {
+                return Err("剪貼簿 BI_BITFIELDS 遮罩資料不完整。".to_string());
+            }
+            let r_mask = read_u32_le(dib, 40);
+            let g_mask = read_u32_le(dib, 44);
+            let b_mask = read_u32_le(dib, 48);
+            bitfield_masks = Some((r_mask, g_mask, b_mask, 0));
+            pixel_offset = pixel_offset.saturating_add(12);
+        } else if header_size >= 52 {
+            let r_mask = read_u32_le(dib, 40);
+            let g_mask = read_u32_le(dib, 44);
+            let b_mask = read_u32_le(dib, 48);
+            let a_mask = if header_size >= 56 {
+                read_u32_le(dib, 52)
+            } else {
+                0
+            };
+            bitfield_masks = Some((r_mask, g_mask, b_mask, a_mask));
+        }
     }
     if clr_used > 0 {
-        pixel_offset = pixel_offset.saturating_add(clr_used * 4);
+        pixel_offset = pixel_offset.saturating_add(clr_used.saturating_mul(4));
     } else if bit_count <= 8 {
         pixel_offset = pixel_offset.saturating_add((1usize << bit_count) * 4);
     }
@@ -121,27 +166,56 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         return Err("剪貼簿圖片像素偏移無效。".to_string());
     }
     let src = &dib[pixel_offset..];
-    let mut rgba = vec![0u8; w * h * 4];
 
     match bit_count {
         32 => {
-            let stride = w * 4;
-            if src.len() < stride * h {
+            let stride = w.checked_mul(4).ok_or_else(|| "圖片列寬溢位。".to_string())?;
+            let required = stride
+                .checked_mul(h)
+                .ok_or_else(|| "圖片資料大小溢位。".to_string())?;
+            if src.len() < required {
                 return Err("32 位元 DIB 像素資料長度不足。".to_string());
             }
+            let mut rgba = vec![0u8; required];
+            let masks = bitfield_masks.and_then(|(rm, gm, bm, am)| {
+                if rm == 0 && gm == 0 && bm == 0 {
+                    None
+                } else {
+                    Some((rm, gm, bm, am))
+                }
+            });
             for dst_y in 0..h {
                 let src_y = if top_down { dst_y } else { h - 1 - dst_y };
                 let s_row = &src[src_y * stride..(src_y + 1) * stride];
                 let d_row = &mut rgba[dst_y * stride..(dst_y + 1) * stride];
-                for x in 0..w {
-                    let b = s_row[x * 4];
-                    let g = s_row[x * 4 + 1];
-                    let r = s_row[x * 4 + 2];
-                    let a = s_row[x * 4 + 3];
-                    d_row[x * 4] = r;
-                    d_row[x * 4 + 1] = g;
-                    d_row[x * 4 + 2] = b;
-                    d_row[x * 4 + 3] = a;
+                if let Some((rm, gm, bm, am)) = masks {
+                    for x in 0..w {
+                        let px = u32::from_le_bytes([
+                            s_row[x * 4],
+                            s_row[x * 4 + 1],
+                            s_row[x * 4 + 2],
+                            s_row[x * 4 + 3],
+                        ]);
+                        d_row[x * 4] = extract_mask_channel(px, rm);
+                        d_row[x * 4 + 1] = extract_mask_channel(px, gm);
+                        d_row[x * 4 + 2] = extract_mask_channel(px, bm);
+                        d_row[x * 4 + 3] = if am == 0 {
+                            255
+                        } else {
+                            extract_mask_channel(px, am)
+                        };
+                    }
+                } else {
+                    for x in 0..w {
+                        let b = s_row[x * 4];
+                        let g = s_row[x * 4 + 1];
+                        let r = s_row[x * 4 + 2];
+                        let a = s_row[x * 4 + 3];
+                        d_row[x * 4] = r;
+                        d_row[x * 4 + 1] = g;
+                        d_row[x * 4 + 2] = b;
+                        d_row[x * 4 + 3] = a;
+                    }
                 }
             }
             // 部分 Win32 截圖來源將 32-bit DIB 的 Alpha 全填為 0，若全部為 0 則視為不透明
@@ -153,10 +227,17 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             Ok((w as u32, h as u32, rgba))
         }
         24 => {
+            if compression != 0 {
+                return Err("24 位元 DIB 不支援 BI_BITFIELDS 壓縮。".to_string());
+            }
             let stride = (w * 3 + 3) & !3;
-            if src.len() < stride * h {
+            let required = stride
+                .checked_mul(h)
+                .ok_or_else(|| "圖片資料大小溢位。".to_string())?;
+            if src.len() < required {
                 return Err("24 位元 DIB 像素資料長度不足。".to_string());
             }
+            let mut rgba = vec![0u8; w * h * 4];
             for dst_y in 0..h {
                 let src_y = if top_down { dst_y } else { h - 1 - dst_y };
                 let s_row = &src[src_y * stride..src_y * stride + w * 3];
@@ -182,13 +263,17 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let mut raw_scanlines = Vec::with_capacity((row_len + 1) * h);
     for y in 0..h {
         raw_scanlines.push(0u8); // Filter type 0 (None)
-        let start = y * row_len;
-        let end = (start + row_len).min(rgba.len());
-        if start < end {
+        let start = y.saturating_mul(row_len);
+        let copied = if start < rgba.len() {
+            let end = start.saturating_add(row_len).min(rgba.len());
             raw_scanlines.extend_from_slice(&rgba[start..end]);
-        }
-        if end - start < row_len {
-            raw_scanlines.resize(raw_scanlines.len() + row_len - (end - start), 0);
+            end - start
+        } else {
+            0
+        };
+        let pad = row_len.saturating_sub(copied);
+        if pad > 0 {
+            raw_scanlines.resize(raw_scanlines.len() + pad, 0);
         }
     }
 

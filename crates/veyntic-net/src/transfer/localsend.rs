@@ -76,6 +76,7 @@ struct ReceiveFileDesc {
     preview: Option<String>,
     token: String,
     received: bool,
+    receiving: bool,
 }
 
 struct ReceiveSession {
@@ -105,7 +106,7 @@ pub struct LocalSendService {
     pub fingerprint: String,
     running: Arc<AtomicBool>,
     shared: Arc<Mutex<LocalSendShared>>,
-    handles: Vec<JoinHandle<()>>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl LocalSendService {
@@ -198,7 +199,7 @@ impl LocalSendService {
             fingerprint,
             running,
             shared,
-            handles,
+            handles: Mutex::new(handles),
         })
     }
 
@@ -310,7 +311,14 @@ impl LocalSendService {
         }
     }
 
-    /// 主動發送多個本機檔案至目標 LocalSend v2 裝置（自動支援 HTTPS/HTTP）
+    /// 即時更新是否自動接受傳入的 LocalSend 檔案／文字請求
+    pub fn set_auto_accept(&self, enabled: bool) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.auto_accept = enabled;
+        }
+    }
+
+    /// 主動發送多個本機檔案至目標 LocalSend v2 裝置（自動支援 HTTPS/HTTP 並採 64KB 串流寫入）
     pub fn send_files_to_peer(&self, peer: &LanPeer, file_paths: &[PathBuf]) -> Result<String, String> {
         if file_paths.is_empty() {
             return Err("未選取任何要傳送的檔案。".to_string());
@@ -322,6 +330,12 @@ impl LocalSendService {
         for (idx, path) in file_paths.iter().enumerate() {
             let meta = fs::metadata(path)
                 .map_err(|e| format!("無法讀取檔案 {}：{}", path.display(), e))?;
+            if meta.len() > u32::MAX as u64 {
+                return Err(format!(
+                    "檔案「{}」超過單檔 4GB 傳輸上限（WinHTTP Content-Length 限制）。",
+                    path.display()
+                ));
+            }
             let id = format!("f{}", idx + 1);
             let name = path
                 .file_name()
@@ -381,22 +395,19 @@ impl LocalSendService {
             let Some(file_tok) = tokens.get(&id).and_then(|v| v.as_str()) else {
                 continue;
             };
-            let bytes =
-                fs::read(&path).map_err(|e| format!("讀取傳送檔案 {} 失敗：{}", path.display(), e))?;
             let target_path = format!(
                 "/api/localsend/v2/upload?sessionId={}&fileId={}&token={}",
                 url_encode(session_id),
                 url_encode(&id),
                 url_encode(file_tok)
             );
-            let (up_status, _) = send_http_request(
+            let (up_status, _) = send_http_file_stream(
                 &peer.protocol,
                 &peer.ip,
                 peer.port,
-                "POST",
                 &target_path,
                 "application/octet-stream",
-                &bytes,
+                &path,
             )?;
             if !(200..300).contains(&up_status) {
                 return Err(format!("傳送檔案至 LocalSend 失敗（HTTP {}）。", up_status));
@@ -464,7 +475,7 @@ impl LocalSendService {
                     url_encode(sid),
                     url_encode(tok)
                 );
-                let _ = send_http_request(
+                let (up_status, _) = send_http_request(
                     &peer.protocol,
                     &peer.ip,
                     peer.port,
@@ -472,14 +483,17 @@ impl LocalSendService {
                     &path,
                     "text/plain; charset=utf-8",
                     payload,
-                );
+                )?;
+                if !(200..300).contains(&up_status) {
+                    return Err(format!("傳送文字至 LocalSend 失敗（HTTP {}）。", up_status));
+                }
             }
         }
         Ok(format!("已傳送文字至「{}」", peer.alias))
     }
 
     /// 立即停止 LocalSend 服務並等待所有執行緒結束
-    pub fn stop(&mut self) {
+    pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
         // 喚醒所有等待決策的傳入連線，避免阻塞關閉
         if let Ok(guard) = self.shared.lock() {
@@ -492,7 +506,12 @@ impl LocalSendService {
                 }
             }
         }
-        for h in self.handles.drain(..) {
+        let joined = self
+            .handles
+            .lock()
+            .map(|mut h| std::mem::take(&mut *h))
+            .unwrap_or_default();
+        for h in joined {
             let _ = h.join();
         }
     }
@@ -625,15 +644,23 @@ fn run_udp_multicast_listener(running: Arc<AtomicBool>, shared: Arc<Mutex<LocalS
                             })
                             .unwrap_or_default();
                         if !body.is_empty() {
-                            let _ = send_http_request(
-                                &peer.protocol,
-                                &peer.ip,
-                                peer.port,
-                                "POST",
-                                "/api/localsend/v2/register",
-                                "application/json; charset=utf-8",
-                                body.as_bytes(),
-                            );
+                            // 派發至獨立短生命執行緒回報 /register，避免阻塞 UDP 監聽迴圈導致 stop() 卡死
+                            let protocol = peer.protocol.clone();
+                            let ip = peer.ip.clone();
+                            let port = peer.port;
+                            let _ = thread::Builder::new()
+                                .name("localsend-reg".to_string())
+                                .spawn(move || {
+                                    let _ = send_http_request(
+                                        &protocol,
+                                        &ip,
+                                        port,
+                                        "POST",
+                                        "/api/localsend/v2/register",
+                                        "application/json; charset=utf-8",
+                                        body.as_bytes(),
+                                    );
+                                });
                         }
                     }
                 }
@@ -808,7 +835,10 @@ fn handle_tcp_client(
     if method == "POST"
         && (path == "/api/localsend/v2/register" || path == "/api/localsend/v1/register")
     {
-        let body = read_body_bytes(&mut stream, leftover, content_len.min(64 * 1024) as usize)?;
+        let Ok(body) = read_body_bytes(&mut stream, leftover, content_len, is_chunked, 64 * 1024)
+        else {
+            return write_http_json(&mut stream, "400 Bad Request", r#"{"message":"Invalid body"}"#);
+        };
         let text = String::from_utf8_lossy(&body);
         let _ = parse_and_register_peer(&text, &addr.ip().to_string(), shared);
         let json = shared
@@ -828,6 +858,7 @@ fn handle_tcp_client(
             &addr.ip().to_string(),
             leftover,
             content_len,
+            is_chunked,
             shared,
         );
     }
@@ -863,9 +894,12 @@ fn handle_prepare_upload(
     remote_ip: &str,
     leftover: &[u8],
     content_len: u64,
+    is_chunked: bool,
     shared: &Arc<Mutex<LocalSendShared>>,
 ) -> std::io::Result<()> {
-    let body = read_body_bytes(stream, leftover, content_len.min(512 * 1024) as usize)?;
+    let Ok(body) = read_body_bytes(stream, leftover, content_len, is_chunked, 512 * 1024) else {
+        return write_http_json(stream, "400 Bad Request", r#"{"message":"Invalid body"}"#);
+    };
     let Ok(root) = serde_json::from_slice::<Value>(&body) else {
         return write_http_json(stream, "400 Bad Request", r#"{"message":"Invalid JSON"}"#);
     };
@@ -919,7 +953,12 @@ fn handle_prepare_upload(
             preview,
             token: random_token(),
             received: false,
+            receiving: false,
         });
+    }
+
+    if descriptors.is_empty() {
+        return write_http_json(stream, "400 Bad Request", r#"{"message":"No valid files"}"#);
     }
 
     // 確認是否自動接受，否則推入待確認佇列並等待 UI 呼叫 resolve_request（最多 60 秒）
@@ -967,7 +1006,9 @@ fn handle_prepare_upload(
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
-                let (next_d, timeout) = cvar.wait_timeout(d, rem).unwrap();
+                let (next_d, timeout) = cvar
+                    .wait_timeout(d, rem)
+                    .unwrap_or_else(|e| e.into_inner());
                 d = next_d;
                 if timeout.timed_out() {
                     break;
@@ -1044,8 +1085,9 @@ fn handle_prepare_upload(
     write_http_json(stream, "200 OK", &resp)
 }
 
-/// 解碼 HTTP/1.1 `Transfer-Encoding: chunked` 串流並寫入目標（相容官方 iOS／Android LocalSend 分塊上傳）。
-fn decode_chunked_to_writer<R: Read, W: Write>(
+/// 嚴格解碼 HTTP/1.1 `Transfer-Encoding: chunked` 串流並寫入目標（相容官方 iOS／Android LocalSend 與 Web Drop 分塊上傳）。
+/// 若遇無效 hex 長度或尚未收到結尾 `0\r\n` 即提早 EOF，一律回傳 `Err`。
+pub(crate) fn decode_chunked_to_writer<R: Read, W: Write>(
     stream: &mut R,
     leftover: &[u8],
     writer: &mut W,
@@ -1069,13 +1111,30 @@ fn decode_chunked_to_writer<R: Read, W: Write>(
             if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
                 break pos;
             }
-            if buf.len() > 8192 || !read_more(stream, &mut buf, &mut tmp)? {
-                return Ok(total);
+            if buf.len() > 8192 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "chunked 區塊長度標頭過長",
+                ));
+            }
+            if !read_more(stream, &mut buf, &mut tmp)? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "chunked 串流未見結尾區塊即提早中斷",
+                ));
             }
         };
         let size_line = String::from_utf8_lossy(&buf[..line_end]);
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(hex_part, 16).unwrap_or(0);
+        if hex_part.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunked 區塊長度為空",
+            ));
+        }
+        let chunk_size = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "無效的 chunked 十六進位長度")
+        })?;
         buf.drain(..line_end + 2);
 
         if chunk_size == 0 {
@@ -1086,7 +1145,10 @@ fn decode_chunked_to_writer<R: Read, W: Write>(
         let mut remaining = chunk_size;
         while remaining > 0 {
             if buf.is_empty() && !read_more(stream, &mut buf, &mut tmp)? {
-                return Ok(total);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "chunked 區塊內容提早中斷",
+                ));
             }
             let take = remaining.min(buf.len());
             writer.write_all(&buf[..take])?;
@@ -1095,18 +1157,47 @@ fn decode_chunked_to_writer<R: Read, W: Write>(
             total += take as u64;
         }
 
-        // 略過每個 chunk 尾端的 \r\n
+        // 嚴格驗證並略過每個 chunk 尾端的 \r\n
         while buf.len() < 2 {
             if !read_more(stream, &mut buf, &mut tmp)? {
-                return Ok(total);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "chunked 區塊結尾 CRLF 提早中斷",
+                ));
             }
         }
-        if &buf[..2] == b"\r\n" {
-            buf.drain(..2);
+        if &buf[..2] != b"\r\n" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunked 區塊結尾格式錯誤（缺少 CRLF）",
+            ));
         }
+        buf.drain(..2);
     }
 
     Ok(total)
+}
+
+/// 確保收檔過程中若發生任何錯誤或提早返回，都會將 `receiving` 旗標重設為 `false`
+struct ReceivingGuard<'a> {
+    shared: &'a Arc<Mutex<LocalSendShared>>,
+    session_id: String,
+    file_id: String,
+    active: bool,
+}
+
+impl<'a> Drop for ReceivingGuard<'a> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut guard) = self.shared.lock() {
+                if let Some(sess) = guard.sessions.get_mut(&self.session_id) {
+                    if let Some(f) = sess.files.get_mut(&self.file_id) {
+                        f.receiving = false;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn handle_upload(
@@ -1122,61 +1213,107 @@ fn handle_upload(
     let file_token = query.get("token").cloned().unwrap_or_default();
 
     let (sender_alias, desc, receive_dir, convert_heic) = {
-        let Ok(guard) = shared.lock() else {
+        let Ok(mut guard) = shared.lock() else {
             return write_http_json(stream, "500 Internal Server Error", r#"{"message":"Lock"}"#);
         };
-        let Some(sess) = guard.sessions.get(&session_id) else {
+        let receive_dir = guard.receive_dir.clone();
+        let convert_heic = guard.convert_heic_to_jpg;
+        let Some(sess) = guard.sessions.get_mut(&session_id) else {
             return write_http_json(stream, "403 Forbidden", r#"{"message":"Invalid session"}"#);
         };
-        let Some(desc) = sess.files.get(&file_id) else {
+        let sender_alias = sess.sender_alias.clone();
+        let Some(desc) = sess.files.get_mut(&file_id) else {
             return write_http_json(stream, "403 Forbidden", r#"{"message":"Invalid file"}"#);
         };
         if desc.token != file_token {
             return write_http_json(stream, "403 Forbidden", r#"{"message":"Invalid token"}"#);
         }
-        if desc.received {
-            return write_http_json(stream, "409 Conflict", r#"{"message":"Already received"}"#);
+        if desc.received || desc.receiving {
+            return write_http_json(
+                stream,
+                "409 Conflict",
+                r#"{"message":"Already received or in progress"}"#,
+            );
         }
-        (
-            sess.sender_alias.clone(),
-            desc.clone(),
-            guard.receive_dir.clone(),
-            guard.convert_heic_to_jpg,
-        )
+        // 鎖內立即標記接收中，消除並行重複上傳的 TOCTOU 競態
+        desc.receiving = true;
+        (sender_alias, desc.clone(), receive_dir, convert_heic)
+    };
+
+    let mut recv_guard = ReceivingGuard {
+        shared,
+        session_id: session_id.clone(),
+        file_id: file_id.clone(),
+        active: true,
     };
 
     let _ = fs::create_dir_all(&receive_dir);
     let dest_path = build_unique_incoming_path(&receive_dir, &desc.file_name);
-    let mut file = File::create(&dest_path)?;
+    let mut file = match File::create(&dest_path) {
+        Ok(f) => f,
+        Err(e) => return Err(e),
+    };
 
-    if is_chunked {
-        decode_chunked_to_writer(stream, leftover, &mut file)?;
+    let transfer_ok: Result<(), ()> = if is_chunked {
+        match decode_chunked_to_writer(stream, leftover, &mut file) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(()),
+        }
     } else {
         let expected = if content_len > 0 { content_len } else { desc.size };
         let mut written = 0u64;
+        let mut io_ok = true;
         if !leftover.is_empty() {
             let take = if expected > 0 {
                 (leftover.len() as u64).min(expected) as usize
             } else {
                 leftover.len()
             };
-            file.write_all(&leftover[..take])?;
-            written += take as u64;
+            if file.write_all(&leftover[..take]).is_err() {
+                io_ok = false;
+            } else {
+                written += take as u64;
+            }
         }
 
         let mut buf = [0u8; 65536];
-        while expected > written {
+        while io_ok && expected > written {
             let want = ((expected - written) as usize).min(buf.len());
-            let n = stream.read(&mut buf[..want])?;
-            if n == 0 {
-                break;
+            match stream.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if file.write_all(&buf[..n]).is_err() {
+                        io_ok = false;
+                        break;
+                    }
+                    written += n as u64;
+                }
+                Err(_) => {
+                    io_ok = false;
+                    break;
+                }
             }
-            file.write_all(&buf[..n])?;
-            written += n as u64;
         }
-    }
-    file.flush()?;
+
+        if io_ok && (expected == 0 || written >= expected) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    };
+
+    let flush_ok = transfer_ok.is_ok() && file.flush().is_ok();
     drop(file);
+
+    if !flush_ok {
+        // 傳輸不完整或解碼失敗：立即刪除殘檔，不標記 received、不推送收件事件
+        let _ = fs::remove_file(&dest_path);
+        return write_http_json(
+            stream,
+            "400 Bad Request",
+            r#"{"message":"Incomplete or corrupted upload"}"#,
+        );
+    }
 
     // 若為 LocalSend 純文字訊息（帶 preview 或 message.txt），直接讀取文字交由剪貼簿自動複製
     let is_text_message = is_localsend_text_type(&desc.file_type, &desc.file_name, desc.preview.is_some())
@@ -1219,6 +1356,7 @@ fn handle_upload(
         if let Some(sess) = guard.sessions.get_mut(&session_id) {
             if let Some(f) = sess.files.get_mut(&file_id) {
                 f.received = true;
+                f.receiving = false;
             }
             if sess.files.values().all(|f| f.received) {
                 guard.sessions.remove(&session_id);
@@ -1228,8 +1366,204 @@ fn handle_upload(
         guard.received.insert(0, received_item);
         guard.received.truncate(20);
     }
+    recv_guard.active = false;
 
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+/// 透過 Windows 原生 WinHTTP 以 64KB 串流方式上傳本機檔案，避免將大型檔案整份載入記憶體
+fn send_http_file_stream(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    path: &str,
+    content_type: &str,
+    file_path: &Path,
+) -> Result<(u16, String), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWriteData,
+        SECURITY_FLAG_IGNORE_CERT_CN_INVALID, SECURITY_FLAG_IGNORE_CERT_DATE_INVALID,
+        SECURITY_FLAG_IGNORE_UNKNOWN_CA, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_SECURITY_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    let mut file =
+        File::open(file_path).map_err(|e| format!("開啟傳送檔案 {} 失敗：{}", file_path.display(), e))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("讀取檔案大小 {} 失敗：{}", file_path.display(), e))?
+        .len();
+    if file_len > u32::MAX as u64 {
+        return Err(format!(
+            "檔案「{}」超過單檔 4GB 傳輸上限（WinHTTP Content-Length 限制）。",
+            file_path.display()
+        ));
+    }
+    let total_len = file_len as u32;
+
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    let ua = to_wide("Veyntic/3.6.0");
+    let w_host = to_wide(host);
+    let w_method = to_wide("POST");
+    let w_path = to_wide(path);
+    let headers_str = format!("Content-Type: {}\r\n", content_type);
+    let w_headers = to_wide(&headers_str);
+
+    unsafe {
+        let session = WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("無法建立 WinHTTP 工作階段".to_string());
+        }
+        let _ = WinHttpSetTimeouts(session, 5000, 5000, 30000, 60000);
+
+        let connect = WinHttpConnect(session, PCWSTR(w_host.as_ptr()), port, 0);
+        if connect.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("無法連線至 {}:{}", host, port));
+        }
+
+        let flags = if is_https {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let req = WinHttpOpenRequest(
+            connect,
+            PCWSTR(w_method.as_ptr()),
+            PCWSTR(w_path.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return Err("無法建立 LocalSend HTTP 請求".to_string());
+        }
+
+        if is_https {
+            let sec_flags: u32 = SECURITY_FLAG_IGNORE_UNKNOWN_CA
+                | SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+                | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+            let _ = WinHttpSetOption(
+                Some(req),
+                WINHTTP_OPTION_SECURITY_FLAGS,
+                Some(&sec_flags.to_ne_bytes()),
+            );
+        }
+
+        if WinHttpSendRequest(
+            req,
+            Some(&w_headers[..w_headers.len() - 1]),
+            None,
+            0,
+            total_len,
+            0,
+        )
+        .is_err()
+        {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("傳送請求至 {}:{} 失敗", host, port));
+        }
+
+        let mut remaining = file_len;
+        let mut chunk_buf = [0u8; 65536];
+        while remaining > 0 {
+            let want = (remaining as usize).min(chunk_buf.len());
+            let n = match file.read(&mut chunk_buf[..want]) {
+                Ok(0) => {
+                    let _ = WinHttpCloseHandle(req);
+                    let _ = WinHttpCloseHandle(connect);
+                    let _ = WinHttpCloseHandle(session);
+                    return Err(format!(
+                        "讀取檔案 {} 時提早結束（檔案可能已被更動）",
+                        file_path.display()
+                    ));
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = WinHttpCloseHandle(req);
+                    let _ = WinHttpCloseHandle(connect);
+                    let _ = WinHttpCloseHandle(session);
+                    return Err(format!("讀取傳送檔案 {} 失敗：{}", file_path.display(), e));
+                }
+            };
+            let mut offset = 0usize;
+            while offset < n {
+                let mut written: u32 = 0;
+                if WinHttpWriteData(
+                    req,
+                    Some(chunk_buf[offset..n].as_ptr() as *const _),
+                    (n - offset) as u32,
+                    &mut written,
+                )
+                .is_err()
+                    || written == 0
+                {
+                    let _ = WinHttpCloseHandle(req);
+                    let _ = WinHttpCloseHandle(connect);
+                    let _ = WinHttpCloseHandle(session);
+                    return Err(format!("串流寫入檔案至 {}:{} 失敗", host, port));
+                }
+                offset += written as usize;
+            }
+            remaining -= n as u64;
+        }
+
+        if WinHttpReceiveResponse(req, std::ptr::null_mut()).is_err() {
+            let _ = WinHttpCloseHandle(req);
+            let _ = WinHttpCloseHandle(connect);
+            let _ = WinHttpCloseHandle(session);
+            return Err(format!("等待 {}:{} 回應失敗", host, port));
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut _),
+            &mut status_len,
+            std::ptr::null_mut(),
+        );
+
+        let mut resp_bytes = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; avail.min(65536) as usize];
+            let mut read: u32 = 0;
+            if WinHttpReadData(req, chunk.as_mut_ptr() as *mut _, chunk.len() as u32, &mut read)
+                .is_err()
+                || read == 0
+            {
+                break;
+            }
+            resp_bytes.extend_from_slice(&chunk[..read as usize]);
+        }
+
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(connect);
+        let _ = WinHttpCloseHandle(session);
+
+        Ok((status_code as u16, String::from_utf8_lossy(&resp_bytes).to_string()))
+    }
 }
 
 /// 透過 Windows 原生 WinHTTP 發送 HTTP 或 HTTPS 請求（自動允許區網 LocalSend 自簽憑證）
@@ -1366,12 +1700,49 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn read_body_bytes(stream: &mut TcpStream, leftover: &[u8], max_len: usize) -> std::io::Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(max_len);
-    out.extend_from_slice(&leftover[..leftover.len().min(max_len)]);
+struct LimitedVecWriter {
+    buf: Vec<u8>,
+    max_len: usize,
+}
+
+impl Write for LimitedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP Body 超過大小上限",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn read_body_bytes(
+    stream: &mut TcpStream,
+    leftover: &[u8],
+    content_len: u64,
+    is_chunked: bool,
+    max_len: usize,
+) -> std::io::Result<Vec<u8>> {
+    if is_chunked {
+        let mut writer = LimitedVecWriter {
+            buf: Vec::new(),
+            max_len,
+        };
+        decode_chunked_to_writer(stream, leftover, &mut writer)?;
+        return Ok(writer.buf);
+    }
+    let target = content_len.min(max_len as u64) as usize;
+    let mut out = Vec::with_capacity(target);
+    out.extend_from_slice(&leftover[..leftover.len().min(target)]);
     let mut buf = [0u8; 8192];
-    while out.len() < max_len {
-        let want = (max_len - out.len()).min(buf.len());
+    while out.len() < target {
+        let want = (target - out.len()).min(buf.len());
         let n = stream.read(&mut buf[..want])?;
         if n == 0 {
             break;
@@ -1391,11 +1762,32 @@ fn write_http_json(stream: &mut TcpStream, status: &str, json: &str) -> std::io:
     stream.write_all(resp.as_bytes())
 }
 
+/// 標準 RFC 3986 `%XX` 解碼（不將 `+` 轉為空白，避免破壞 token 或編碼識別字）
+fn percent_decode_strict(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 fn parse_simple_query(raw: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for pair in raw.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            map.insert(k.to_string(), v.to_string());
+            map.insert(percent_decode_strict(k), percent_decode_strict(v));
         }
     }
     map
@@ -1482,7 +1874,7 @@ mod tests {
         let src_file = recv_dir.join("source_payload.txt");
         fs::write(&src_file, b"LocalSend v2 Rust Roundtrip!").unwrap();
 
-        let mut receiver = LocalSendService::start(
+        let receiver = LocalSendService::start(
             0,
             "ReceiverPC".to_string(),
             recv_dir.clone(),
@@ -1491,7 +1883,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut sender = LocalSendService::start(
+        let sender = LocalSendService::start(
             0,
             "SenderPC".to_string(),
             recv_dir.clone(),

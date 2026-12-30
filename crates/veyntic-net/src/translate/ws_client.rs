@@ -14,15 +14,18 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WinHttpWebSocketClose,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
     WinHttpWebSocketCompleteUpgrade, WinHttpWebSocketReceive, WinHttpWebSocketSend,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE,
     WINHTTP_WEB_SOCKET_BUFFER_TYPE, WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE,
-    WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE,
-    WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+    WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
 };
+
+/// WinHTTP 逾時錯誤碼（靜音無回傳期間不應視為致命錯誤）
+const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
 
 use super::audio::AudioPacket;
 use super::protocol::{
@@ -51,7 +54,7 @@ impl SecretKey {
         self.bytes.is_empty()
     }
 
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         std::str::from_utf8(&self.bytes).unwrap_or("")
     }
 }
@@ -72,15 +75,50 @@ pub trait TranslateCallbacks: Send + Sync {
     fn on_subtitle(&self, source: &str, translated: &str, is_final: bool);
     fn on_status(&self, status: &str);
     fn on_error(&self, error: &str);
+    /// 背景會話結束（含正常停止或致命錯誤退出）時觸發，供外層同步更新 running 狀態
+    fn on_session_ended(&self) {}
+}
+
+/// 供外層控制器於 `stop()` 時立即關閉進行中的 WinHTTP WebSocket 句柄，喚醒阻塞中的接收執行緒
+#[derive(Default)]
+pub struct WsCancelHandle {
+    active_ws: Mutex<Option<Arc<WinHttpWebSocket>>>,
+}
+
+impl WsCancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn set(&self, ws: Option<Arc<WinHttpWebSocket>>) {
+        if let Ok(mut g) = self.active_ws.lock() {
+            *g = ws;
+        }
+    }
+
+    /// 立即關閉目前作用中的 WebSocket 句柄，使阻塞中的 `WinHttpWebSocketReceive` 立刻退出
+    pub fn cancel(&self) {
+        let ws = self.active_ws.lock().ok().and_then(|mut g| g.take());
+        if let Some(ws) = ws {
+            ws.close();
+        }
+    }
 }
 
 #[derive(Default)]
 struct SessionOutcome {
+    setup_succeeded: bool,
     handshake_rejected: bool,
     fatal_auth_or_model: bool,
     quota_limited: bool,
     requested_reconnect: bool,
     message: String,
+}
+
+enum WsRecvEvent {
+    Message(String),
+    Timeout,
+    Closed,
 }
 
 /// 重置已快取的握手變體（切換模型 ID 時呼叫）
@@ -97,8 +135,30 @@ pub fn run_translate_session_loop(
     audio_rx: Receiver<AudioPacket>,
     callbacks: Arc<dyn TranslateCallbacks>,
 ) {
+    run_translate_session_loop_with_cancel(
+        api_key,
+        model_id,
+        target_language,
+        stop_flag,
+        audio_rx,
+        callbacks,
+        None,
+    );
+}
+
+/// 執行 Gemini Live Translate 雙向串流主迴圈（支援外部 `WsCancelHandle` 立即中斷阻塞讀取）
+pub fn run_translate_session_loop_with_cancel(
+    api_key: SecretKey,
+    model_id: String,
+    target_language: String,
+    stop_flag: Arc<AtomicBool>,
+    audio_rx: Receiver<AudioPacket>,
+    callbacks: Arc<dyn TranslateCallbacks>,
+    cancel_handle: Option<Arc<WsCancelHandle>>,
+) {
     if api_key.is_empty() {
         callbacks.on_error("尚未設定 Gemini API 金鑰，請先於設定中輸入。");
+        callbacks.on_session_ended();
         return;
     }
 
@@ -130,6 +190,7 @@ pub fn run_translate_session_loop(
             &stop_flag,
             &audio_rx,
             &callbacks,
+            cancel_handle.as_deref(),
             &mut resumption_handle,
         );
 
@@ -158,9 +219,11 @@ pub fn run_translate_session_loop(
             break;
         }
 
-        // 握手成功，快取此變體
-        CACHED_WORKING_VARIANT.store(variant as i32, Ordering::Relaxed);
-        tried_variants.clear();
+        // 僅在 setupComplete 確認握手成功後才快取此變體，避免把失敗變體寫入快取
+        if outcome.setup_succeeded {
+            CACHED_WORKING_VARIANT.store(variant as i32, Ordering::Relaxed);
+            tried_variants.clear();
+        }
 
         if outcome.quota_limited {
             quota_retries += 1;
@@ -199,6 +262,11 @@ pub fn run_translate_session_loop(
         callbacks.on_status("Gemini Live 連線中斷，正在自動重連…");
         sleep_interruptible(&stop_flag, Duration::from_millis(backoff_ms));
     }
+
+    if let Some(ref cancel) = cancel_handle {
+        cancel.set(None);
+    }
+    callbacks.on_session_ended();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,6 +279,7 @@ fn run_single_ws_session(
     stop_flag: &Arc<AtomicBool>,
     audio_rx: &Receiver<AudioPacket>,
     callbacks: &Arc<dyn TranslateCallbacks>,
+    cancel_handle: Option<&WsCancelHandle>,
     out_resumption_handle: &mut Option<String>,
 ) -> SessionOutcome {
     let mut outcome = SessionOutcome::default();
@@ -224,10 +293,24 @@ fn run_single_ws_session(
         }
     };
 
+    if let Some(cancel) = cancel_handle {
+        cancel.set(Some(Arc::clone(&ws)));
+    }
+    if stop_flag.load(Ordering::Relaxed) {
+        ws.close();
+        if let Some(cancel) = cancel_handle {
+            cancel.set(None);
+        }
+        return outcome;
+    }
+
     // 1. 送出 Setup 握手 JSON 並等待 setupComplete
     let setup_json = build_setup_json(model_id, variant, target_language, resumption_handle);
     if let Err(e) = ws.send_text(&setup_json) {
         outcome.message = sanitize_error_message(&e);
+        if let Some(cancel) = cancel_handle {
+            cancel.set(None);
+        }
         return outcome;
     }
 
@@ -235,11 +318,14 @@ fn run_single_ws_session(
     let mut setup_done = false;
     while !setup_done && !stop_flag.load(Ordering::Relaxed) && Instant::now() < setup_deadline {
         match ws.receive_text() {
-            Ok(Some(frame)) => {
+            Ok(WsRecvEvent::Message(frame)) => {
                 let parsed = parse_server_message(&frame);
                 if let Some(err_msg) = parsed.error_message {
                     outcome.message = format_close_error(None, &err_msg);
                     classify_error_text(&err_msg, false, &mut outcome);
+                    if let Some(cancel) = cancel_handle {
+                        cancel.set(None);
+                    }
                     return outcome;
                 }
                 if parsed.setup_complete {
@@ -247,14 +333,23 @@ fn run_single_ws_session(
                     break;
                 }
             }
-            Ok(None) => {
+            Ok(WsRecvEvent::Timeout) => {
+                continue;
+            }
+            Ok(WsRecvEvent::Closed) => {
                 outcome.handshake_rejected = true;
                 outcome.message = "Gemini Live 伺服器於握手階段關閉連線。".to_string();
+                if let Some(cancel) = cancel_handle {
+                    cancel.set(None);
+                }
                 return outcome;
             }
             Err(e) => {
                 outcome.message = sanitize_error_message(&e);
                 classify_error_text(&e, false, &mut outcome);
+                if let Some(cancel) = cancel_handle {
+                    cancel.set(None);
+                }
                 return outcome;
             }
         }
@@ -262,9 +357,13 @@ fn run_single_ws_session(
 
     if !setup_done {
         outcome.message = "Gemini Live 握手逾時，正在重新嘗試…".to_string();
+        if let Some(cancel) = cancel_handle {
+            cancel.set(None);
+        }
         return outcome;
     }
 
+    outcome.setup_succeeded = true;
     callbacks.on_status("Gemini Live 即時字幕已連線，正在聆聽系統音訊…");
 
     // 2. 建立獨立接收執行緒，與目前執行緒（音訊傳送）並行運作
@@ -284,7 +383,7 @@ fn run_single_ws_session(
     let recv_thread = thread::spawn(move || {
         while !stop_recv.load(Ordering::Relaxed) && !sess_stop_recv.load(Ordering::Relaxed) {
             match ws_recv.receive_text() {
-                Ok(Some(frame)) => {
+                Ok(WsRecvEvent::Message(frame)) => {
                     if !has_relevant_server_field(&frame) {
                         continue;
                     }
@@ -338,13 +437,19 @@ fn run_single_ws_session(
                         break;
                     }
                 }
-                Ok(None) => {
+                Ok(WsRecvEvent::Timeout) => {
+                    // 靜音等待期間逾時屬正常現象，持續等待而不中斷會話
+                    continue;
+                }
+                Ok(WsRecvEvent::Closed) => {
                     sess_stop_recv.store(true, Ordering::Relaxed);
                     break;
                 }
                 Err(e) => {
-                    if let Ok(mut o) = outcome_recv.lock() {
-                        o.message = sanitize_error_message(&e);
+                    if !stop_recv.load(Ordering::Relaxed) && !sess_stop_recv.load(Ordering::Relaxed) {
+                        if let Ok(mut o) = outcome_recv.lock() {
+                            o.message = sanitize_error_message(&e);
+                        }
                     }
                     sess_stop_recv.store(true, Ordering::Relaxed);
                     break;
@@ -400,6 +505,9 @@ fn run_single_ws_session(
     }
 
     session_stop.store(true, Ordering::Relaxed);
+    if let Some(cancel) = cancel_handle {
+        cancel.set(None);
+    }
     ws.close();
     let _ = recv_thread.join();
 
@@ -492,7 +600,7 @@ fn classify_error_text(text: &str, after_setup: bool, outcome: &mut SessionOutco
         outcome.handshake_rejected = true;
         return;
     }
-    if !after_setup && lower.contains("not found") {
+    if !after_setup && (lower.contains("not found") || lower.contains("404")) {
         outcome.fatal_auth_or_model = true;
     }
 }
@@ -535,7 +643,7 @@ impl WinHttpWebSocket {
             if session.is_null() {
                 return Err("無法初始化 WinHTTP 工作階段。".to_string());
             }
-            let _ = WinHttpSetTimeouts(session, 10_000, 15_000, 15_000, 30_000);
+            let _ = WinHttpSetTimeouts(session, 10_000, 15_000, 15_000, 15_000);
 
             let connect = WinHttpConnect(session, PCWSTR(host.as_ptr()), 443, 0);
             if connect.is_null() {
@@ -575,12 +683,29 @@ impl WinHttpWebSocket {
             }
 
             let ws = WinHttpWebSocketCompleteUpgrade(req, Some(0));
-            let _ = WinHttpCloseHandle(req);
             if ws.is_null() {
+                let mut status_code: u32 = 0;
+                let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+                let _ = WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    PCWSTR::null(),
+                    Some(&mut status_code as *mut u32 as *mut _),
+                    &mut status_len,
+                    std::ptr::null_mut(),
+                );
+                let _ = WinHttpCloseHandle(req);
                 let _ = WinHttpCloseHandle(connect);
                 let _ = WinHttpCloseHandle(session);
+                if status_code != 0 {
+                    return Err(format!(
+                        "Gemini Live WebSocket 升級遭拒絕（HTTP {}，請檢查 API 金鑰權限或模型名稱）。",
+                        status_code
+                    ));
+                }
                 return Err("Gemini Live WebSocket 升級遭拒絕（請檢查 API 金鑰權限）。".to_string());
             }
+            let _ = WinHttpCloseHandle(req);
 
             Ok(Self {
                 session,
@@ -612,13 +737,16 @@ impl WinHttpWebSocket {
         }
     }
 
-    fn receive_text(&self) -> Result<Option<String>, String> {
+    fn receive_text(&self) -> Result<WsRecvEvent, String> {
         let mut msg_buf = Vec::new();
         let mut chunk = vec![0u8; 16384];
         const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
         let mut overflowed = false;
 
         loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Ok(WsRecvEvent::Closed);
+            }
             let mut bytes_read: u32 = 0;
             let mut buf_type = WINHTTP_WEB_SOCKET_BUFFER_TYPE::default();
             let code = unsafe {
@@ -631,11 +759,20 @@ impl WinHttpWebSocket {
                 )
             };
             if code != 0 {
+                if self.closed.load(Ordering::Acquire) {
+                    return Ok(WsRecvEvent::Closed);
+                }
+                if code == ERROR_WINHTTP_TIMEOUT {
+                    if msg_buf.is_empty() {
+                        return Ok(WsRecvEvent::Timeout);
+                    }
+                    continue;
+                }
                 return Err(format!("WebSocket 接收中斷（代碼 {}）", code));
             }
 
             if buf_type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE {
-                return Ok(None);
+                return Ok(WsRecvEvent::Closed);
             }
 
             let n = bytes_read as usize;
@@ -651,27 +788,25 @@ impl WinHttpWebSocket {
                 || buf_type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE
             {
                 if overflowed {
-                    return Ok(Some(String::new()));
+                    return Ok(WsRecvEvent::Message(String::new()));
                 }
-                return Ok(Some(String::from_utf8_lossy(&msg_buf).to_string()));
+                return Ok(WsRecvEvent::Message(
+                    String::from_utf8_lossy(&msg_buf).to_string(),
+                ));
             }
             if buf_type != WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE
                 && buf_type != WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE
             {
-                return Ok(Some(String::new()));
+                return Ok(WsRecvEvent::Message(String::new()));
             }
         }
     }
 
     fn close(&self) {
-        if !self.closed.swap(true, Ordering::Relaxed) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            // 直接關閉 WebSocket 句柄，立即喚醒阻塞中的 WinHttpWebSocketReceive／Send，避免卡住逾時
             unsafe {
-                let _ = WinHttpWebSocketClose(
-                    self.ws,
-                    WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS.0 as u16,
-                    None,
-                    0,
-                );
+                let _ = WinHttpCloseHandle(self.ws);
             }
         }
     }
@@ -681,7 +816,6 @@ impl Drop for WinHttpWebSocket {
     fn drop(&mut self) {
         self.close();
         unsafe {
-            let _ = WinHttpCloseHandle(self.ws);
             let _ = WinHttpCloseHandle(self.connect);
             let _ = WinHttpCloseHandle(self.session);
         }

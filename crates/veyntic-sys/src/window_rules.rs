@@ -128,24 +128,20 @@ pub fn matches_non_overlay_rule(exe_name: &str, rules: &[String]) -> bool {
     if target.is_empty() {
         return false;
     }
-    let target_stem = target
-        .strip_suffix(".exe")
-        .or_else(|| target.strip_suffix(".EXE"))
-        .unwrap_or(&target);
+    let target_lower = target.to_ascii_lowercase();
+    let target_stem = target_lower.strip_suffix(".exe").unwrap_or(&target_lower);
 
     rules.iter().any(|r| {
         let rule = normalize_exe_name(r);
         if rule.is_empty() {
             return false;
         }
-        if rule.eq_ignore_ascii_case(&target) {
+        let rule_lower = rule.to_ascii_lowercase();
+        if rule_lower == target_lower {
             return true;
         }
-        let rule_stem = rule
-            .strip_suffix(".exe")
-            .or_else(|| rule.strip_suffix(".EXE"))
-            .unwrap_or(&rule);
-        rule_stem.eq_ignore_ascii_case(target_stem)
+        let rule_stem = rule_lower.strip_suffix(".exe").unwrap_or(&rule_lower);
+        rule_stem == target_stem
     })
 }
 
@@ -211,7 +207,7 @@ pub fn evaluate_window_retreat_pure(
             .iter()
             .find(|w| {
                 w.is_maximized
-                    && normalize_exe_name(&w.exe_name) == fg_exe
+                    && normalize_exe_name(&w.exe_name).eq_ignore_ascii_case(&fg_exe)
                     && is_window_on_monitor(&w.bounds, &monitor_rect)
             })
             .map(|w| w.hwnd)
@@ -226,7 +222,10 @@ pub fn evaluate_window_retreat_pure(
     }
 }
 
-/// 判斷視窗是否位於指定螢幕（中心點在螢幕內，或重疊面積超過視窗面積一半，或最大化貼合螢幕）
+/// 判斷視窗是否影響指定螢幕（含跨螢幕延伸視窗）：
+/// - 中心點落於該螢幕內；或
+/// - 與該螢幕交集面積達視窗面積 20% 以上；或
+/// - 與該螢幕水平重疊 >= 80px 且交集高度 >= 40px（兼顧跨螢幕視窗於次螢幕退讓，並排除 7–8px 最大化隱形邊框溢位）
 fn is_window_on_monitor(bounds: &PixelRect, monitor_rect: &PixelRect) -> bool {
     if !bounds.is_valid() || !monitor_rect.is_valid() {
         return false;
@@ -235,12 +234,17 @@ fn is_window_on_monitor(bounds: &PixelRect, monitor_rect: &PixelRect) -> bool {
     if monitor_rect.contains_point(cx, cy) {
         return true;
     }
-    let overlap = bounds.overlap_area(monitor_rect);
+    let overlap_w = (bounds.right.min(monitor_rect.right) - bounds.left.max(monitor_rect.left)).max(0) as i64;
+    let overlap_h = (bounds.bottom.min(monitor_rect.bottom) - bounds.top.max(monitor_rect.top)).max(0) as i64;
+    let overlap = overlap_w * overlap_h;
     if overlap <= 0 {
         return false;
     }
     let win_area = ((bounds.right - bounds.left) as i64) * ((bounds.bottom - bounds.top) as i64);
-    overlap * 2 >= win_area
+    if overlap * 5 >= win_area {
+        return true;
+    }
+    overlap_w >= 80 && overlap_h >= 40
 }
 
 /// 實時列舉目前開啟的可見頂層視窗清單（供 UI 一鍵勾選加入例外名單與規則判定使用）。
@@ -410,7 +414,9 @@ mod tests {
         assert!(add_non_overlay_rule(&mut rules, "Code.exe"));
         assert!(!add_non_overlay_rule(&mut rules, "code.exe"));
         assert!(matches_non_overlay_rule("CODE.EXE", &rules));
+        assert!(matches_non_overlay_rule("Code.Exe", &rules));
         assert!(matches_non_overlay_rule("code", &rules));
+        assert!(matches_non_overlay_rule("code.eXe", &["Code.Exe".to_string()]));
         assert!(!matches_non_overlay_rule("notepad.exe", &rules));
 
         assert!(remove_non_overlay_rule(&mut rules, "CODE.exe"));
@@ -615,6 +621,69 @@ mod tests {
                 &windows,
                 monitor,
                 taskbar,
+                &rules,
+                NonOverlayMode::AutoHideSlideOut
+            ),
+            RetreatAction::AutoHideSlideOut
+        );
+    }
+
+    #[test]
+    fn same_app_dialog_matches_case_insensitively() {
+        let (monitor, taskbar) = sample_monitor();
+        let rules = vec!["code.exe".to_string()];
+        let windows = vec![
+            VisibleWindowInfo {
+                hwnd: 601,
+                pid: 4001,
+                exe_name: "code.exe".to_string(),
+                title: "VS Code".to_string(),
+                bounds: PixelRect::new(0, 0, 1920, 1080),
+                is_maximized: true,
+                is_foreground: false,
+            },
+            VisibleWindowInfo {
+                hwnd: 602,
+                pid: 4001,
+                exe_name: "Code.exe".to_string(),
+                title: "Open File".to_string(),
+                bounds: PixelRect::new(500, 300, 1100, 700),
+                is_maximized: false,
+                is_foreground: true,
+            },
+        ];
+        assert_eq!(
+            evaluate_window_retreat_pure(
+                &windows,
+                monitor,
+                taskbar,
+                &rules,
+                NonOverlayMode::AutoHideSlideOut
+            ),
+            RetreatAction::AutoHideSlideOut
+        );
+    }
+
+    #[test]
+    fn cross_monitor_window_triggers_retreat_on_secondary_monitor() {
+        let secondary_monitor = PixelRect::new(1920, 0, 3840, 1080);
+        let secondary_taskbar = PixelRect::new(2020, 1020, 3740, 1072);
+        let rules = vec!["code.exe".to_string()];
+        // 視窗主體在主螢幕，向右延伸進入副螢幕 240px 且覆蓋副螢幕工作列
+        let windows = vec![VisibleWindowInfo {
+            hwnd: 701,
+            pid: 5001,
+            exe_name: "Code.exe".to_string(),
+            title: "Wide Editor".to_string(),
+            bounds: PixelRect::new(400, 100, 2160, 1060),
+            is_maximized: false,
+            is_foreground: true,
+        }];
+        assert_eq!(
+            evaluate_window_retreat_pure(
+                &windows,
+                secondary_monitor,
+                secondary_taskbar,
                 &rules,
                 NonOverlayMode::AutoHideSlideOut
             ),

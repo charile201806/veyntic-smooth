@@ -223,6 +223,24 @@ pub fn check_for_updates(manifest_url: Option<&str>, channel: &str) -> UpdateChe
     }
 }
 
+/// 自下載 URL 安全擷取本地檔名：先剝除 `?` 與 `#` 之後的 query/fragment，再過濾 Windows 非法檔名字元。
+fn extract_safe_download_filename(url: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or("");
+    let raw_name = without_query.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let sanitized: String = raw_name
+        .chars()
+        .filter(|c| {
+            !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control()
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches([' ', '.']);
+    if trimmed.is_empty() {
+        "veyntic-update.zip".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 下載更新檔至暫存資料夾並嚴格驗證 SHA-256（驗證失敗自動刪除暫存檔）。
 pub fn download_and_verify(
     release: &ResolvedRelease,
@@ -234,12 +252,7 @@ pub fn download_and_verify(
     };
     fs::create_dir_all(staging_root).map_err(|e| format!("建立更新暫存目錄失敗：{e}"))?;
 
-    let file_name = release
-        .download_url
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("veyntic-update.zip");
+    let file_name = extract_safe_download_filename(&release.download_url);
     let download_path = staging_root.join(file_name);
 
     http::download_to_file(
@@ -316,7 +329,8 @@ pub fn prepare_and_launch_update(
     };
 
     if let Some(guard_src) = guard_candidate {
-        let guard_run = std::env::temp_dir().join("veyntic-guard-run.exe");
+        // 檔名加入目前 PID，避免前次 15 秒健康檢查守護行程尚未結束時發生重入鎖檔衝突
+        let guard_run = std::env::temp_dir().join(format!("veyntic-guard-run-{pid}.exe"));
         fs::copy(&guard_src, &guard_run).map_err(|e| format!("複製更新守護程序失敗：{e}"))?;
         let data_root = nexora_data_root();
         // v3 升級 v3 使用獨立備份目錄 `Backup\v3-prev`，絕不污染專供 v2 救援用的 `Backup\v2`
@@ -366,7 +380,8 @@ pub fn switch_to_v2_stable(
 
     if has_local_backup && guard_src.exists() {
         before_exit();
-        let guard_run = std::env::temp_dir().join("veyntic-guard-run.exe");
+        let pid = std::process::id();
+        let guard_run = std::env::temp_dir().join(format!("veyntic-guard-run-{pid}.exe"));
         fs::copy(&guard_src, &guard_run).map_err(|e| format!("複製回退守護程序失敗：{e}"))?;
         let exe_name = if backup_dir.join("Veyntic.exe").exists() {
             "Veyntic.exe"
@@ -375,7 +390,7 @@ pub fn switch_to_v2_stable(
         };
         Command::new(&guard_run)
             .arg("--mode=rollback")
-            .arg(format!("--pid={}", std::process::id()))
+            .arg(format!("--pid={pid}"))
             .arg(format!("--target={}", target_dir.display()))
             .arg(format!("--backup={}", backup_dir.display()))
             .arg(format!("--data-root={}", data_root.display()))
@@ -534,10 +549,11 @@ fn launch_fallback_batch_updater(
     staging_root: &Path,
 ) -> Result<(), String> {
     let bat_path = staging_root.join("apply_update.bat");
+    // 關閉 delayed expansion 以免路徑中的 `!` 遭誤展開，並僅跳脫 `%`
     let escape = |s: &str| s.replace('%', "%%");
     let script = format!(
         "@echo off\r\n\
-setlocal enabledelayedexpansion\r\n\
+setlocal disabledelayedexpansion\r\n\
 chcp 65001 >nul\r\n\
 set \"TARGET_PID={pid}\"\r\n\
 set \"SRC_DIR={src}\"\r\n\
@@ -547,15 +563,17 @@ set \"TEMP_DIR={tmp}\"\r\n\
 set /a WAIT_COUNT=0\r\n\
 :wait_exit\r\n\
 tasklist /FI \"PID eq %TARGET_PID%\" 2>nul | find /I \"%TARGET_PID%\" >nul\r\n\
-if %ERRORLEVEL%==0 (\r\n\
-    set /a WAIT_COUNT+=1\r\n\
-    if !WAIT_COUNT! GEQ 40 goto do_copy\r\n\
-    ping -n 2 127.0.0.1 >nul\r\n\
-    goto wait_exit\r\n\
-)\r\n\
+if errorlevel 1 goto wait_settled\r\n\
+set /a WAIT_COUNT+=1\r\n\
+if %WAIT_COUNT% GEQ 40 goto do_copy\r\n\
+ping -n 2 127.0.0.1 >nul\r\n\
+goto wait_exit\r\n\
+:wait_settled\r\n\
 ping -n 2 127.0.0.1 >nul\r\n\
 :do_copy\r\n\
 xcopy \"%SRC_DIR%\\*\" \"%DST_DIR%\\\" /E /Y /I /Q >nul 2>&1\r\n\
+if not exist \"%SRC_DIR%\\%APP_EXE%\" if exist \"%SRC_DIR%\\Veyntic.exe\" copy /Y \"%SRC_DIR%\\Veyntic.exe\" \"%DST_DIR%\\%APP_EXE%\" >nul 2>&1\r\n\
+if not exist \"%SRC_DIR%\\smooth.exe\" if exist \"%DST_DIR%\\smooth.exe\" if exist \"%SRC_DIR%\\Veyntic.exe\" copy /Y \"%SRC_DIR%\\Veyntic.exe\" \"%DST_DIR%\\smooth.exe\" >nul 2>&1\r\n\
 if exist \"%DST_DIR%\\%APP_EXE%\" start \"\" \"%DST_DIR%\\%APP_EXE%\"\r\n\
 start \"\" /b cmd /c ping -n 3 127.0.0.1 ^>nul ^& rmdir /s /q \"%TEMP_DIR%\" ^>nul 2^>^&1\r\n\
 exit /b 0\r\n",
@@ -688,6 +706,24 @@ mod tests {
         assert_eq!(
             sanitize_extract_relative_path("Veyntic.exe").unwrap(),
             PathBuf::from("Veyntic.exe")
+        );
+    }
+
+    #[test]
+    fn extract_safe_download_filename_strips_query_fragment_and_illegal_chars() {
+        assert_eq!(
+            extract_safe_download_filename(
+                "https://cdn.example.com/releases/Veyntic-3.8.0.zip?token=abc&sig=1#latest"
+            ),
+            "Veyntic-3.8.0.zip"
+        );
+        assert_eq!(
+            extract_safe_download_filename("https://cdn.example.com/dl/bad:name*.exe?v=2"),
+            "badname.exe"
+        );
+        assert_eq!(
+            extract_safe_download_filename("https://cdn.example.com/dl/?only=query"),
+            "veyntic-update.zip"
         );
     }
 

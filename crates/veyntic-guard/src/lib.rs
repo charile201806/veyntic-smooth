@@ -100,22 +100,52 @@ fn is_protected_dir_name(name: &str) -> bool {
     PROTECTED_DIRS.iter().any(|p| *p == lower)
 }
 
+/// 判斷備份目標目錄是否屬於「僅首次保留」的 v2 救援備份（例如 `v2`、`v2-backup`、`backup_v2`）。
+/// 若為 v3 升級備份（如 `Backup\v3-prev`），每次升級皆應覆蓋更新為升級前版本，避免後續升級備份鎖死在過舊版。
+fn is_preserve_once_v2_backup(backup_dir: &Path) -> bool {
+    let Some(name) = backup_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "v2" || lower == "v2-backup" || lower == "backup_v2" || lower.starts_with("v2-")
+}
+
 /// 安全覆寫單一檔案（針對 Windows 正在執行或被 `--watch` 守護程序佔用的 `.exe`）：
-/// 1. 先嘗試直接覆寫（最多 3 次快速重試）；
-/// 2. 若仍被檔案鎖定，利用 Windows 允許「更名執行中檔案」的特性將舊檔移為 `*.old` 後立即寫入新檔；
-/// 3. 最後再重試最多 20 次（總計 5 秒）等待背景 `--watch` 程序釋放鎖定。
+/// 1. 先嘗試直接覆寫；
+/// 2. 自第 3 次嘗試起（`attempt >= 2`），每次重試皆允許利用 Windows「更名執行中檔案」的特性將舊檔移為 `*.old`，
+///    若 `*.old` 亦被鎖定則自動改用帶毫秒時間戳的 `*.old.{ms}` 閃避；
+/// 3. 最多重試 20 次（總計約 5 秒）等待背景行程或防毒釋放鎖定。
 fn copy_single_file_with_retry(src_path: &Path, dst_path: &Path) -> Result<(), String> {
     let mut last_err = None;
     for attempt in 0..20 {
         match fs::copy(src_path, dst_path) {
             Ok(_) => return Ok(()),
             Err(e) => {
-                // 第 3 次嘗試失敗後，嘗試將鎖定中的舊檔更名移開（Windows 允許更名執行中的 exe）
-                if attempt == 2 && dst_path.exists() {
+                // 第 3 次起（attempt >= 2）每次重試都允許嘗試更名閃避，避免前一次仍短暫鎖檔後失去閃避機會
+                if attempt >= 2 && dst_path.exists() {
                     if let Some(name) = dst_path.file_name().and_then(|n| n.to_str()) {
-                        let aside = dst_path.with_file_name(format!("{name}.old"));
-                        let _ = fs::remove_file(&aside);
-                        if fs::rename(dst_path, &aside).is_ok() {
+                        let primary_aside = dst_path.with_file_name(format!("{name}.old"));
+                        let primary_ready =
+                            !primary_aside.exists() || fs::remove_file(&primary_aside).is_ok();
+                        let moved_aside =
+                            if primary_ready && fs::rename(dst_path, &primary_aside).is_ok() {
+                                Some(primary_aside)
+                            } else {
+                                // `.old` 仍被先前殘留行程鎖定時，改用帶毫秒時間戳的備用名稱閃避
+                                let ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis())
+                                    .unwrap_or(attempt as u128);
+                                let stamped_aside =
+                                    dst_path.with_file_name(format!("{name}.old.{ms}"));
+                                if fs::rename(dst_path, &stamped_aside).is_ok() {
+                                    Some(stamped_aside)
+                                } else {
+                                    None
+                                }
+                            };
+
+                        if let Some(aside) = moved_aside {
                             if fs::copy(src_path, dst_path).is_ok() {
                                 return Ok(());
                             }
@@ -208,10 +238,14 @@ pub fn execute_upgrade(plan: &UpgradePlan) -> Result<Option<u32>, String> {
         wait_for_process_exit(pid, 15_000);
     }
 
-    // 僅在升級目標為 v3 且尚無 v2 備份時，先完整備份當前可執行的 v2
+    // 升級目標為 v3 時備份當前可執行版本：
+    // - 若備份目標為 v2 救援目錄（v2 / v2-backup / backup_v2），僅首次尚無備份時建立，永久保留最初 v2 備份；
+    // - 若為 v3 -> v3 備份目錄（如 Backup\v3-prev），每次升級皆覆蓋更新為升級前版本。
     if plan.target_arch == "v3" && plan.target_dir.exists() {
         let backup_exe = plan.backup_v2_dir.join(&plan.exe_name);
-        if !backup_exe.exists() {
+        let should_backup =
+            !is_preserve_once_v2_backup(&plan.backup_v2_dir) || !backup_exe.exists();
+        if should_backup {
             copy_app_files_with_retry(&plan.target_dir, &plan.backup_v2_dir)?;
         }
         let _ = backup_v2_settings_once(&plan.data_root)?;
@@ -317,57 +351,89 @@ pub fn execute_rollback(plan: &RollbackPlan) -> Result<Option<u32>, String> {
     Ok(None)
 }
 
-/// 監控 v3 啟動後是否穩定存活達 health_secs 秒；若連續崩潰達 3 次自動回退至 v2
+/// 等待指定行程至多 `health_secs` 秒，回傳該行程是否在期限內提早閃退（`true` = 提早退出）。
+fn wait_and_check_early_exit(pid: u32, health_secs: u64) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let deadline = Instant::now() + Duration::from_secs(health_secs);
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            // 無法開啟剛啟動子行程的同步控制代碼，表示行程已於開啟前即刻閃退結束
+            return true;
+        };
+        let mut crashed_early = false;
+        while Instant::now() < deadline {
+            let rem = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(500) as u32;
+            let wait_res = WaitForSingleObject(handle, rem);
+            if wait_res == WAIT_OBJECT_0 {
+                crashed_early = true;
+                break;
+            }
+        }
+        let _ = CloseHandle(handle);
+        crashed_early
+    }
+}
+
+/// 監控 v3 啟動後是否穩定存活達 `health_secs` 秒；
+/// 若於期限內提早閃退，自動於 Watchdog 內重試啟動最多 `MAX_CRASH_BEFORE_ROLLBACK`（3）次並累計 `crash_count`，
+/// 連續 3 次均在期限內閃退時立刻觸發自動回滾。
 pub fn monitor_v3_health(
     pid: u32,
     health_secs: u64,
     rollback_plan: &RollbackPlan,
 ) -> Result<bool, String> {
-    let deadline = Instant::now() + Duration::from_secs(health_secs);
-    let mut crashed_early = false;
+    let mut current_pid = Some(pid);
 
-    unsafe {
-        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            while Instant::now() < deadline {
-                let rem = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(500) as u32;
-                let wait_res = WaitForSingleObject(handle, rem);
-                if wait_res == WAIT_OBJECT_0 {
-                    crashed_early = true;
-                    break;
-                }
-            }
-            let _ = CloseHandle(handle);
+    loop {
+        let crashed_early = match current_pid {
+            Some(watch_pid) => wait_and_check_early_exit(watch_pid, health_secs),
+            None => true,
+        };
+
+        let mut state = load_boot_state(&rollback_plan.data_root).unwrap_or(BootState {
+            arch: "v3".to_string(),
+            version: "3.6.0".to_string(),
+            crash_count: 0,
+            pending_health_check: true,
+        });
+
+        if !crashed_early {
+            state.crash_count = 0;
+            state.pending_health_check = false;
+            save_boot_state(&rollback_plan.data_root, &state)?;
+            return Ok(true);
         }
-    }
 
-    let mut state = load_boot_state(&rollback_plan.data_root).unwrap_or(BootState {
-        arch: "v3".to_string(),
-        version: "3.6.0".to_string(),
-        crash_count: 0,
-        pending_health_check: true,
-    });
-
-    if !crashed_early {
-        state.crash_count = 0;
-        state.pending_health_check = false;
+        // 提早閃退：累計崩潰次數並立即落盤
+        state.crash_count = state.crash_count.saturating_add(1);
+        state.pending_health_check = true;
         save_boot_state(&rollback_plan.data_root, &state)?;
-        return Ok(true);
+
+        if state.should_auto_rollback() {
+            let _ = execute_rollback(rollback_plan)?;
+            return Ok(false);
+        }
+
+        // 尚未達自動回滾門檻：短暫緩衝後於 Watchdog 內重試啟動新版並繼續監控
+        thread::sleep(Duration::from_millis(500));
+        let primary_exe = rollback_plan.target_dir.join(&rollback_plan.exe_name);
+        let exe_path = if primary_exe.exists() {
+            primary_exe
+        } else {
+            rollback_plan.target_dir.join("Veyntic.exe")
+        };
+        current_pid = Command::new(&exe_path)
+            .current_dir(&rollback_plan.target_dir)
+            .creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0)
+            .spawn()
+            .ok()
+            .map(|c| c.id());
     }
-
-    // 提早閃退：累計崩潰次數
-    state.crash_count += 1;
-    state.pending_health_check = true;
-    save_boot_state(&rollback_plan.data_root, &state)?;
-
-    if state.should_auto_rollback() {
-        let _ = execute_rollback(rollback_plan)?;
-        return Ok(false);
-    }
-
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -527,6 +593,108 @@ mod tests {
         let state = load_boot_state(&data_root).unwrap();
         assert_eq!(state.arch, "v2");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v3_prev_backup_is_overwritten_on_subsequent_upgrades() {
+        let root = make_temp_sandbox("v3_prev_refresh");
+        let target = root.join("current");
+        let staging = root.join("staging");
+        let backup_v3 = root.join("Backup").join("v3-prev");
+        let data_root = root.join("data_root");
+
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(target.join("Veyntic.exe"), b"V3_7_0").unwrap();
+        fs::write(staging.join("Veyntic.exe"), b"V3_8_0").unwrap();
+
+        // 第一次 v3 -> v3 升級：v3-prev 應為 3.7.0
+        execute_upgrade(&UpgradePlan {
+            wait_pid: None,
+            staging_dir: staging.clone(),
+            target_dir: target.clone(),
+            backup_v2_dir: backup_v3.clone(),
+            data_root: data_root.clone(),
+            exe_name: "Veyntic.exe".to_string(),
+            target_version: "3.8.0".to_string(),
+            target_arch: "v3".to_string(),
+            launch_after: false,
+            health_check_secs: 0,
+        })
+        .unwrap();
+        assert_eq!(fs::read(backup_v3.join("Veyntic.exe")).unwrap(), b"V3_7_0");
+
+        // 第二次 v3 -> v3 升級：v3-prev 應覆蓋更新為 3.8.0，而非鎖死在 3.7.0
+        fs::write(staging.join("Veyntic.exe"), b"V3_9_0").unwrap();
+        execute_upgrade(&UpgradePlan {
+            wait_pid: None,
+            staging_dir: staging.clone(),
+            target_dir: target.clone(),
+            backup_v2_dir: backup_v3.clone(),
+            data_root: data_root.clone(),
+            exe_name: "Veyntic.exe".to_string(),
+            target_version: "3.9.0".to_string(),
+            target_arch: "v3".to_string(),
+            launch_after: false,
+            health_check_secs: 0,
+        })
+        .unwrap();
+        assert_eq!(fs::read(target.join("Veyntic.exe")).unwrap(), b"V3_9_0");
+        assert_eq!(fs::read(backup_v3.join("Veyntic.exe")).unwrap(), b"V3_8_0");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watchdog_retries_from_zero_crashes_and_triggers_auto_rollback() {
+        let root = make_temp_sandbox("watchdog_retry");
+        let target = root.join("current");
+        let backup = root.join("Backup").join("v3-prev");
+        let data_root = root.join("data_root");
+
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        // 放入無效執行檔內容模擬新版啟動即失敗，備份為可用舊版
+        fs::write(target.join("Veyntic.exe"), b"V3_CORRUPTED").unwrap();
+        fs::write(backup.join("Veyntic.exe"), b"V3_PREV_SAFE").unwrap();
+
+        save_boot_state(
+            &data_root,
+            &BootState {
+                arch: "v3".to_string(),
+                version: "3.9.0".to_string(),
+                crash_count: 0,
+                pending_health_check: true,
+            },
+        )
+        .unwrap();
+
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "1"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+
+        let rollback_plan = RollbackPlan {
+            wait_pid: None,
+            target_dir: target.clone(),
+            backup_v2_dir: backup.clone(),
+            data_root: data_root.clone(),
+            exe_name: "Veyntic.exe".to_string(),
+            restore_settings: false,
+            launch_after: false,
+        };
+
+        // 從 crash_count = 0 開始，Watchdog 應自動重試累計至 3 次並觸發自動回滾
+        let healthy = monitor_v3_health(pid, 2, &rollback_plan).unwrap();
+        let _ = child.wait();
+
+        assert!(!healthy);
+        assert_eq!(
+            fs::read(target.join("Veyntic.exe")).unwrap(),
+            b"V3_PREV_SAFE"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -331,28 +331,30 @@ pub fn try_extract_committed_sentence(text: &str) -> Option<(String, String)> {
     None
 }
 
-/// 確保任何錯誤訊息或日誌絕對不外洩 Gemini API Key（遮罩 `?key=...` 與 `AIza...` 片段）
+/// 確保任何錯誤訊息或日誌絕對不外洩 Gemini API Key（遮罩所有 `?key=...` 與 `AIza...` 片段）
 pub fn sanitize_error_message(raw: &str) -> String {
     let mut out = raw.to_string();
-    // 遮罩 URL 查詢參數中的 key=...
-    while let Some(pos) = out.find("key=") {
-        let start = pos + 4;
+    // 以游標向後掃描，確保多個 key=... 全部遮罩，不漏掉第二把金鑰
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = out[search_from..].find("key=") {
+        let start = search_from + rel_pos + 4;
         let end = out[start..]
             .find(|c: char| c.is_whitespace() || c == '&' || c == '"' || c == '\'' || c == ')')
             .map(|rel| start + rel)
             .unwrap_or(out.len());
-        if &out[start..end] == "[REDACTED]" {
-            break;
-        }
         out.replace_range(start..end, "[REDACTED]");
+        search_from = start + "[REDACTED]".len();
     }
-    // 遮罩任何 AIza 開頭的金鑰字樣
-    while let Some(pos) = out.find("AIza") {
+    // 遮罩所有 AIza 開頭的金鑰字樣
+    let mut key_search_from = 0usize;
+    while let Some(rel_pos) = out[key_search_from..].find("AIza") {
+        let pos = key_search_from + rel_pos;
         let end = out[pos..]
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
             .map(|rel| pos + rel)
             .unwrap_or(out.len());
         out.replace_range(pos..end, "[REDACTED_KEY]");
+        key_search_from = pos + "[REDACTED_KEY]".len();
     }
     out
 }

@@ -38,6 +38,14 @@ pub static TOWNS: Turn = Turn(AtomicU64::new(0));
 pub static CALENDARS: Turn = Turn(AtomicU64::new(0));
 pub static GITHUB: Turn = Turn(AtomicU64::new(0));
 
+/// 非同步檔案／資料夾選取對話框的目標動作，避免在 UI 主執行緒同步呼叫 `IFileOpenDialog`。
+pub enum ExtPickKind {
+    ReceiveFolder,
+    SendFileToPeer(String),
+    ShareTransferFile,
+    ShareTransferPhoto,
+}
+
 /// Everything that arrives from other threads. A number in front is the turn it belongs to.
 pub enum Msg {
     Key(os::keys::Key),
@@ -108,6 +116,10 @@ pub enum Msg {
     ExtUpdateFailed(String),
     /// LocalSend 主動傳檔結果。
     ExtTransferSent(Result<String, String>),
+    /// 背景檔案／資料夾選取對話框結果。
+    ExtPathPicked(ExtPickKind, Option<PathBuf>),
+    /// 即時字幕懸浮條拖曳後的新座標（同步回主執行緒記憶體設定）。
+    ExtTranslatePos(i32, i32),
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -452,7 +464,7 @@ pub fn agents(link: &Link) {
     });
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
-pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
+pub fn limits(link: &Link, cfg: &smooth_core::config::Ai, show_antigravity: bool) {
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
         let f = claude_file();
@@ -477,6 +489,31 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         if cfg.t3 {
             all.extend(t3);
         }
+        if show_antigravity {
+            // 載入本機標準 Antigravity 配額設定檔並轉換為 Smooth AI 額度模型（絕不探測未公開本機服務）
+            let agy = veyntic_ext::ai_quota::load_antigravity_quota();
+            let now = os::util::now();
+            let windows: Vec<usage::Window> = agy
+                .windows
+                .iter()
+                .map(|w| usage::Window {
+                    label: w.label.clone(),
+                    used: w.used_percent(),
+                    resets_at: w.resets_at,
+                    length: if w.length > 0 { w.length as i64 } else { veyntic_ext::ai_quota::FIVE_HOUR_WINDOW_SECS as i64 },
+                })
+                .collect();
+            if !windows.is_empty() {
+                all.push(Plan {
+                    id: "antigravity".into(),
+                    name: "Antigravity".into(),
+                    maker: "Antigravity".into(),
+                    windows,
+                    seen: if agy.updated_at > 0 { agy.updated_at } else { now },
+                    spare: 0,
+                });
+            }
+        }
         for s in &cfg.sources {
             let own = match s.starts_with("https://") {
                 true => usage::own(&fetched(s), s, os::util::now()),
@@ -491,7 +528,8 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         all.sort_by_key(|p| match p.id.as_str() {
             "claude" => 0,
             "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+            "antigravity" => 2,
+            _ => 3 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
         // A slow custom source may have kept this worker alive across an account switch.
         if home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {

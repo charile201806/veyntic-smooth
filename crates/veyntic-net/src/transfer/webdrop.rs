@@ -55,7 +55,7 @@ pub struct WebShareItem {
     #[serde(skip_serializing)]
     pub file_path: Option<PathBuf>,
     #[serde(skip_serializing)]
-    pub memory_bytes: Option<Vec<u8>>,
+    pub memory_bytes: Option<Arc<Vec<u8>>>,
     pub text: String,
 }
 
@@ -362,7 +362,7 @@ impl WebDropServer {
             mime_type: "image/png".to_string(),
             size: png_bytes.len() as u64,
             file_path: None,
-            memory_bytes: Some(png_bytes),
+            memory_bytes: Some(Arc::new(png_bytes)),
             text: String::new(),
         };
         guard.items.insert(0, item.clone());
@@ -750,6 +750,13 @@ fn handle_client(
         return Ok(());
     };
 
+    // 瀏覽器自動請求網站圖示，直接回 404 且不計入配對碼失敗速率限制，避免誤觸 429 封鎖
+    if (req.method == "GET" || req.method == "HEAD")
+        && (req.path == "/favicon.ico" || req.path.starts_with("/apple-touch-icon"))
+    {
+        return write_simple(&mut stream, "404 Not Found", "Not Found");
+    }
+
     let ip_key = peer_addr.ip().to_string();
     let (expected_code, device_name) = state
         .lock()
@@ -843,6 +850,32 @@ fn handle_client(
     write_simple(&mut stream, "404 Not Found", "Not Found")
 }
 
+struct LimitedFileWriter<'a> {
+    file: &'a mut File,
+    written: u64,
+    limit: u64,
+    exceeded: bool,
+}
+
+impl<'a> Write for LimitedFileWriter<'a> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.written.saturating_add(buf.len() as u64) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "上傳檔案超過大小上限",
+            ));
+        }
+        self.file.write_all(buf)?;
+        self.written += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 fn handle_upload(
     stream: &mut TcpStream,
     req: &ParsedHttpRequest,
@@ -856,12 +889,16 @@ fn handle_upload(
         .map(|s| s.as_str())
         .unwrap_or("phone_upload.bin");
 
+    let is_chunked = req
+        .headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
     let content_len = req
         .headers
         .get("content-length")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    if content_len > MAX_UPLOAD_BYTES {
+    if !is_chunked && content_len > MAX_UPLOAD_BYTES {
         return write_json(
             stream,
             "413 Payload Too Large",
@@ -887,34 +924,104 @@ fn handle_upload(
         }
     };
 
-    let mut written = 0u64;
-    if !req.leftover.is_empty() {
-        let take = if content_len > 0 {
-            (req.leftover.len() as u64).min(content_len) as usize
-        } else {
-            req.leftover.len()
+    let written: u64 = if is_chunked {
+        let mut limited = LimitedFileWriter {
+            file: &mut file,
+            written: 0,
+            limit: MAX_UPLOAD_BYTES,
+            exceeded: false,
         };
-        file.write_all(&req.leftover[..take])?;
-        written += take as u64;
-    }
-
-    let mut buf = [0u8; 65536];
-    while content_len > written {
-        let want = ((content_len - written) as usize).min(buf.len());
-        match stream.read(&mut buf[..want]) {
-            Ok(0) => break,
-            Ok(n) => {
-                file.write_all(&buf[..n])?;
-                written += n as u64;
-            }
-            Err(e) => {
+        match super::localsend::decode_chunked_to_writer(stream, &req.leftover, &mut limited) {
+            Ok(n) => n,
+            Err(_) => {
+                let exceeded = limited.exceeded;
+                drop(limited);
                 drop(file);
                 let _ = fs::remove_file(&dest_path);
-                return Err(e);
+                if exceeded {
+                    return write_json(
+                        stream,
+                        "413 Payload Too Large",
+                        r#"{"ok":false,"error":"檔案超過單檔上限"}"#,
+                    );
+                }
+                return write_json(
+                    stream,
+                    "400 Bad Request",
+                    r#"{"ok":false,"error":"分塊上傳中斷或資料無效"}"#,
+                );
             }
         }
+    } else {
+        let mut written = 0u64;
+        if !req.leftover.is_empty() {
+            let take = if content_len > 0 {
+                (req.leftover.len() as u64).min(content_len) as usize
+            } else {
+                req.leftover.len()
+            };
+            if file.write_all(&req.leftover[..take]).is_err() {
+                drop(file);
+                let _ = fs::remove_file(&dest_path);
+                return write_json(
+                    stream,
+                    "500 Internal Server Error",
+                    r#"{"ok":false,"error":"寫入檔案失敗"}"#,
+                );
+            }
+            written += take as u64;
+        }
+
+        let mut buf = [0u8; 65536];
+        while content_len > written {
+            let want = ((content_len - written) as usize).min(buf.len());
+            match stream.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if file.write_all(&buf[..n]).is_err() {
+                        drop(file);
+                        let _ = fs::remove_file(&dest_path);
+                        return write_json(
+                            stream,
+                            "500 Internal Server Error",
+                            r#"{"ok":false,"error":"寫入檔案失敗"}"#,
+                        );
+                    }
+                    written += n as u64;
+                }
+                Err(_) => {
+                    drop(file);
+                    let _ = fs::remove_file(&dest_path);
+                    return write_json(
+                        stream,
+                        "400 Bad Request",
+                        r#"{"ok":false,"error":"上傳連線中斷，檔案不完整"}"#,
+                    );
+                }
+            }
+        }
+
+        if content_len > 0 && written != content_len {
+            drop(file);
+            let _ = fs::remove_file(&dest_path);
+            return write_json(
+                stream,
+                "400 Bad Request",
+                r#"{"ok":false,"error":"上傳資料不完整，已捨棄殘檔"}"#,
+            );
+        }
+        written
+    };
+
+    if file.flush().is_err() {
+        drop(file);
+        let _ = fs::remove_file(&dest_path);
+        return write_json(
+            stream,
+            "500 Internal Server Error",
+            r#"{"ok":false,"error":"寫入磁碟失敗"}"#,
+        );
     }
-    file.flush()?;
     drop(file);
 
     // 若手機透過掃碼快傳上傳 HEIC / HEIF 照片，依設定自動轉成通用 JPG（保留正確直橫方向）
@@ -958,24 +1065,95 @@ fn handle_text_upload(
     ip_key: &str,
     state: &Arc<Mutex<WebDropState>>,
 ) -> std::io::Result<()> {
-    let content_len = req
+    let is_chunked = req
         .headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(req.leftover.len())
-        .min(MAX_TEXT_BYTES);
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
 
-    let mut body = Vec::with_capacity(content_len);
-    body.extend_from_slice(&req.leftover[..req.leftover.len().min(content_len)]);
-    let mut buf = [0u8; 8192];
-    while body.len() < content_len {
-        let want = (content_len - body.len()).min(buf.len());
-        let n = stream.read(&mut buf[..want])?;
-        if n == 0 {
-            break;
+    let body: Vec<u8> = if is_chunked {
+        struct LimitedTextBuf {
+            buf: Vec<u8>,
+            exceeded: bool,
         }
-        body.extend_from_slice(&buf[..n]);
-    }
+        impl Write for LimitedTextBuf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.buf.len().saturating_add(data.len()) > MAX_TEXT_BYTES {
+                    self.exceeded = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "文字超過上限",
+                    ));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = LimitedTextBuf {
+            buf: Vec::new(),
+            exceeded: false,
+        };
+        if super::localsend::decode_chunked_to_writer(stream, &req.leftover, &mut writer).is_err() {
+            if writer.exceeded {
+                return write_json(
+                    stream,
+                    "413 Payload Too Large",
+                    r#"{"ok":false,"error":"文字內容超過 2 MiB 上限"}"#,
+                );
+            }
+            return write_json(
+                stream,
+                "400 Bad Request",
+                r#"{"ok":false,"error":"分塊文字上傳中斷或資料無效"}"#,
+            );
+        }
+        writer.buf
+    } else {
+        let declared_len = req
+            .headers
+            .get("content-length")
+            .and_then(|v| v.parse::<u64>().ok());
+        if let Some(len) = declared_len {
+            if len > MAX_TEXT_BYTES as u64 {
+                return write_json(
+                    stream,
+                    "413 Payload Too Large",
+                    r#"{"ok":false,"error":"文字內容超過 2 MiB 上限"}"#,
+                );
+            }
+        } else if req.leftover.len() > MAX_TEXT_BYTES {
+            return write_json(
+                stream,
+                "413 Payload Too Large",
+                r#"{"ok":false,"error":"文字內容超過 2 MiB 上限"}"#,
+            );
+        }
+
+        let content_len = declared_len
+            .map(|v| v as usize)
+            .unwrap_or(req.leftover.len());
+        let mut body = Vec::with_capacity(content_len);
+        body.extend_from_slice(&req.leftover[..req.leftover.len().min(content_len)]);
+        let mut buf = [0u8; 8192];
+        while body.len() < content_len {
+            let want = (content_len - body.len()).min(buf.len());
+            let n = stream.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        if declared_len.is_some() && body.len() < content_len {
+            return write_json(
+                stream,
+                "400 Bad Request",
+                r#"{"ok":false,"error":"文字上傳連線提早中斷"}"#,
+            );
+        }
+        body
+    };
 
     let raw = String::from_utf8_lossy(&body).to_string();
     let text = if raw.trim_start().starts_with('{') {
@@ -1012,6 +1190,54 @@ fn handle_text_upload(
     write_json(stream, "200 OK", r#"{"ok":true}"#)
 }
 
+/// 產生相容中文與多國語系檔名的 `Content-Disposition`（含 ASCII fallback 與 RFC 5987 `filename*=UTF-8''...`）
+fn build_content_disposition(disp_type: &str, raw_file_name: &str) -> String {
+    let cleaned: String = raw_file_name
+        .chars()
+        .filter(|&c| !matches!(c, '"' | '\\' | '\r' | '\n' | '\0'))
+        .collect();
+    let effective = if cleaned.trim().is_empty() {
+        "download".to_string()
+    } else {
+        cleaned
+    };
+
+    let mut ascii_fallback: String = effective
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && !matches!(c, ';' | '"' | '\\') {
+                c
+            } else if c == ' ' {
+                ' '
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if ascii_fallback.trim_matches(|c| c == '_' || c == ' ').is_empty() {
+        ascii_fallback = "download".to_string();
+    }
+
+    let mut rfc5987 = String::with_capacity(effective.len() * 3);
+    for b in effective.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            rfc5987.push(*b as char);
+        } else {
+            rfc5987.push_str(&format!("%{:02X}", b));
+        }
+    }
+
+    format!(
+        "{}; filename=\"{}\"; filename*=UTF-8''{}",
+        disp_type, ascii_fallback, rfc5987
+    )
+}
+
 fn handle_download(
     stream: &mut TcpStream,
     req: &ParsedHttpRequest,
@@ -1022,13 +1248,18 @@ fn handle_download(
     };
     let head_only = req.method == "HEAD";
     let inline_mode = req.query.get("inline").map(|v| v == "1").unwrap_or(false);
-    let safe_fname = item.file_name.replace(['"', '\r', '\n'], "");
     let mime = if item.mime_type.is_empty() {
         "application/octet-stream"
     } else {
         item.mime_type.as_str()
     };
     let disp_type = if inline_mode { "inline" } else { "attachment" };
+    let content_disp = build_content_disposition(disp_type, &item.file_name);
+    let cache_ctrl = if item.kind == WebShareKind::Image || mime.starts_with("image/") {
+        "private, max-age=60"
+    } else {
+        "no-store"
+    };
 
     // 記憶體圖片（剪貼簿截圖 PNG）直接支援預覽、HEAD 與 Range 206
     if let Some(ref mem) = item.memory_bytes {
@@ -1043,8 +1274,8 @@ fn handle_download(
             };
             let slice = &mem[start as usize..=end as usize];
             let hdr = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Disposition: {}; filename=\"{}\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                mime, disp_type, safe_fname, start, end, total_len, slice.len()
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Disposition: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
+                mime, content_disp, start, end, total_len, slice.len(), cache_ctrl
             );
             stream.write_all(hdr.as_bytes())?;
             if !head_only {
@@ -1053,8 +1284,8 @@ fn handle_download(
             return Ok(());
         }
         let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Disposition: {}; filename=\"{}\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            mime, disp_type, safe_fname, total_len
+            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Disposition: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
+            mime, content_disp, total_len, cache_ctrl
         );
         stream.write_all(hdr.as_bytes())?;
         if !head_only {
@@ -1081,8 +1312,8 @@ fn handle_download(
         };
         let slice_len = end - start + 1;
         let hdr = format!(
-            "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Disposition: {}; filename=\"{}\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            mime, disp_type, safe_fname, start, end, total_len, slice_len
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: {}\r\nContent-Disposition: {}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
+            mime, content_disp, start, end, total_len, slice_len, cache_ctrl
         );
         stream.write_all(hdr.as_bytes())?;
         if !head_only {
@@ -1094,8 +1325,8 @@ fn handle_download(
     }
 
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Disposition: {}; filename=\"{}\"\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        mime, disp_type, safe_fname, total_len
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Disposition: {}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
+        mime, content_disp, total_len, cache_ctrl
     );
     stream.write_all(hdr.as_bytes())?;
     if !head_only {
@@ -1239,7 +1470,7 @@ fn build_mobile_web_app_html(device_name: &str, code: &str) -> String {
     let safe_name = html_escape(device_name);
     let safe_code = html_escape(code);
     format!(
-        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"><title>Veyntic 極速快傳 · {safe_name}</title><style>:root{{--bg:#0a0d14;--card:rgba(22,28,42,.85);--line:rgba(255,255,255,.1);--txt:#f8fafc;--muted:#94a3b8;--acc:#38bdf8;--acc2:#6366f1;--ok:#34d399}}*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(circle at 20% 0%,#172554 0%,#0a0d14 55%);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:16px 16px 36px}}.wrap{{max-width:520px;margin:0 auto}}.hdr{{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}}.brand{{font-size:19px;font-weight:700}}.sub{{font-size:12px;color:var(--muted)}}.pill{{font-size:11px;padding:4px 10px;border-radius:999px;background:rgba(52,211,153,.16);color:var(--ok);border:1px solid rgba(52,211,153,.35)}}.tabs{{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;background:rgba(255,255,255,.04);padding:4px;border-radius:14px;border:1px solid var(--line)}}.tab{{border:0;background:transparent;color:var(--muted);padding:10px;border-radius:11px;font-size:14px;font-weight:600;cursor:pointer}}.tab.on{{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff}}.card{{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px;margin-bottom:12px;backdrop-filter:blur(16px)}}.grid2{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}.drop{{border:1.5px dashed rgba(56,189,248,.5);border-radius:16px;padding:18px 12px;text-align:center;background:rgba(56,189,248,.07);cursor:pointer}}.drop.alt{{border-color:rgba(99,102,241,.55);background:rgba(99,102,241,.08)}}.btn{{border:0;border-radius:12px;padding:10px 14px;font-size:14px;font-weight:600;color:#fff;background:linear-gradient(135deg,var(--acc),var(--acc2));cursor:pointer;text-decoration:none;display:inline-block;text-align:center}}.btn.sec{{background:rgba(255,255,255,.09);color:var(--txt);border:1px solid var(--line)}}textarea{{width:100%;min-height:76px;border-radius:12px;border:1px solid var(--line);background:rgba(10,13,20,.7);color:#fff;padding:11px;font-size:15px}}.row{{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:10px}}.bar{{height:7px;background:rgba(255,255,255,.1);border-radius:999px;overflow:hidden;margin-top:10px;display:none}}.bar>div{{height:100%;width:0%;background:linear-gradient(90deg,var(--acc),var(--ok))}}.item{{padding:12px;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);margin-top:10px}}.item-top{{display:flex;align-items:center;justify-content:space-between;gap:10px}}.thumb{{width:100%;max-height:240px;object-fit:contain;border-radius:10px;margin-top:10px;background:rgba(0,0,0,.35)}}.toast{{font-size:13px;color:var(--ok);margin-top:8px;min-height:18px}}.hide{{display:none}}</style></head><body><div class="wrap"><div class="hdr"><div><div class="brand">Veyntic 極速快傳</div><div class="sub">已連線電腦：{safe_name}</div></div><div class="pill" id="netState">區網直連</div></div><div class="tabs"><button class="tab on" id="tabSend" onclick="showTab('send')">傳送到電腦</button><button class="tab" id="tabRecv" onclick="showTab('recv')">從電腦接收 (<span id="shareCnt">0</span>)</button></div><div id="paneSend"><div class="card"><div class="grid2"><div class="drop" onclick="document.getElementById('photoPick').click()"><b>選取照片</b><div style="font-size:12px;color:var(--muted);margin-top:4px">原畫質相簿／相機</div></div><div class="drop alt" onclick="document.getElementById('filePick').click()"><b>選取檔案</b><div style="font-size:12px;color:var(--muted);margin-top:4px">文件、影片、壓縮檔</div></div></div><input id="photoPick" type="file" accept="image/*" multiple style="display:none" onchange="uploadFiles(this.files,this)"><input id="filePick" type="file" multiple style="display:none" onchange="uploadFiles(this.files,this)"><div class="bar" id="upBar"><div id="upFill"></div></div><div class="toast" id="upMsg"></div></div><div class="card"><div style="font-size:13.5px;font-weight:600;margin-bottom:8px">傳送文字／網址到電腦</div><textarea id="txtBox" placeholder="貼上文字或網址，一鍵傳送至電腦…"></textarea><div class="row"><button class="btn sec" onclick="document.getElementById('txtBox').value=''">清空</button><button class="btn" onclick="sendText()">傳送文字</button></div></div></div><div id="paneRecv" class="hide"><div class="card"><div class="row" style="margin-top:0"><div style="font-size:14px;font-weight:600">電腦分享給手機的項目</div><button class="btn sec" style="padding:6px 10px;font-size:12px" onclick="refreshStatus()">重新整理</button></div><div id="shareList" style="margin-top:8px;color:var(--muted);font-size:13px">尚無待領取項目。</div></div></div></div><script>const CODE='{safe_code}';function showTab(w){{document.getElementById('paneSend').className=w==='send'?'':'hide';document.getElementById('paneRecv').className=w==='recv'?'':'hide';document.getElementById('tabSend').className='tab'+(w==='send'?' on':'');document.getElementById('tabRecv').className='tab'+(w==='recv'?' on':'');if(w==='recv')refreshStatus();}}function fmtSize(n){{if(n>=1048576)return (n/1048576).toFixed(2)+' MB';if(n>=1024)return (n/1024).toFixed(1)+' KB';return n+' B';}}function esc(s){{return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}}function uploadOne(f,i,tot){{return new Promise((res,rej)=>{{const x=new XMLHttpRequest();x.open('POST','/api/webdrop/upload?code='+encodeURIComponent(CODE)+'&name='+encodeURIComponent(f.name));x.upload.onprogress=e=>{{if(e.lengthComputable){{const p=Math.round((e.loaded/e.total)*100);document.getElementById('upFill').style.width=p+'%';document.getElementById('upMsg').textContent='傳送第 '+(i+1)+'/'+tot+' 個：'+f.name+' ('+p+'%)';}}}};x.onload=()=>x.status>=200&&x.status<300?res():rej(new Error('HTTP '+x.status));x.onerror=()=>rej(new Error('網路中斷'));x.send(f);}});}}async function uploadFiles(files,inputEl){{if(!files||!files.length)return;document.getElementById('upBar').style.display='block';try{{for(let i=0;i<files.length;i++)await uploadOne(files[i],i,files.length);document.getElementById('upFill').style.width='100%';document.getElementById('upMsg').textContent='✓ 已傳送 '+files.length+' 個項目至電腦！';if(inputEl)inputEl.value='';refreshStatus();}}catch(e){{document.getElementById('upMsg').textContent='傳送失敗：'+e.message;}}}}async function sendText(){{const b=document.getElementById('txtBox'),t=b.value.trim();if(!t)return;try{{const r=await fetch('/api/webdrop/text?code='+encodeURIComponent(CODE),{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{text:t}})}});if(!r.ok)throw new Error('HTTP '+r.status);b.value='';document.getElementById('upMsg').textContent='✓ 文字已傳送至電腦！';}}catch(e){{document.getElementById('upMsg').textContent='傳送失敗：'+e.message;}}}}function copyText(txt){{if(navigator.clipboard)navigator.clipboard.writeText(txt).then(()=>alert('已複製到手機剪貼簿'));else prompt('請長按複製：',txt);}}async function refreshStatus(){{try{{const r=await fetch('/api/webdrop/status?code='+encodeURIComponent(CODE));if(!r.ok)return;const d=await r.json();const shares=d.shares||[];document.getElementById('shareCnt').textContent=shares.length;const sl=document.getElementById('shareList');if(!shares.length){{sl.innerHTML='尚無待領取項目。';return;}}sl.innerHTML=shares.map(s=>{{const isTxt=s.kind==='text'||s.kind==='url';const isImg=s.kind==='image';const dlUrl='/api/webdrop/download?code='+encodeURIComponent(CODE)+'&id='+encodeURIComponent(s.id);const btn=isTxt?'<button class="btn" style="padding:7px 11px;font-size:12.5px" data-copy="'+esc(s.text)+'" onclick="copyText(this.getAttribute(\'data-copy\'))">一鍵複製</button>':'<a class="btn" style="padding:7px 11px;font-size:12.5px" href="'+dlUrl+'">'+(isImg?'下載原圖':'下載')+'</a>';const preview=isImg?'<img class="thumb" src="'+dlUrl+'&inline=1" alt="'+esc(s.title)+'">':'';return '<div class="item"><div class="item-top"><div><div style="font-size:14px;font-weight:600;word-break:break-all">'+esc(s.title)+'</div><div style="font-size:11.5px;color:var(--muted)">'+fmtSize(s.size)+'</div></div>'+btn+'</div>'+preview+'</div>';}}).join('');}}catch(e){{}}}}refreshStatus();setInterval(refreshStatus,3000);</script></body></html>"#
+        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"><title>Veyntic 極速快傳 · {safe_name}</title><style>:root{{--bg:#0a0d14;--card:rgba(22,28,42,.85);--line:rgba(255,255,255,.1);--txt:#f8fafc;--muted:#94a3b8;--acc:#38bdf8;--acc2:#6366f1;--ok:#34d399}}*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(circle at 20% 0%,#172554 0%,#0a0d14 55%);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:16px 16px 36px}}.wrap{{max-width:520px;margin:0 auto}}.hdr{{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}}.brand{{font-size:19px;font-weight:700}}.sub{{font-size:12px;color:var(--muted)}}.pill{{font-size:11px;padding:4px 10px;border-radius:999px;background:rgba(52,211,153,.16);color:var(--ok);border:1px solid rgba(52,211,153,.35)}}.tabs{{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;background:rgba(255,255,255,.04);padding:4px;border-radius:14px;border:1px solid var(--line)}}.tab{{border:0;background:transparent;color:var(--muted);padding:10px;border-radius:11px;font-size:14px;font-weight:600;cursor:pointer}}.tab.on{{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff}}.card{{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px;margin-bottom:12px;backdrop-filter:blur(16px)}}.grid2{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}.drop{{border:1.5px dashed rgba(56,189,248,.5);border-radius:16px;padding:18px 12px;text-align:center;background:rgba(56,189,248,.07);cursor:pointer}}.drop.alt{{border-color:rgba(99,102,241,.55);background:rgba(99,102,241,.08)}}.btn{{border:0;border-radius:12px;padding:10px 14px;font-size:14px;font-weight:600;color:#fff;background:linear-gradient(135deg,var(--acc),var(--acc2));cursor:pointer;text-decoration:none;display:inline-block;text-align:center}}.btn.sec{{background:rgba(255,255,255,.09);color:var(--txt);border:1px solid var(--line)}}textarea{{width:100%;min-height:76px;border-radius:12px;border:1px solid var(--line);background:rgba(10,13,20,.7);color:#fff;padding:11px;font-size:15px}}.row{{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:10px}}.bar{{height:7px;background:rgba(255,255,255,.1);border-radius:999px;overflow:hidden;margin-top:10px;display:none}}.bar>div{{height:100%;width:0%;background:linear-gradient(90deg,var(--acc),var(--ok))}}.item{{padding:12px;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);margin-top:10px}}.item-top{{display:flex;align-items:center;justify-content:space-between;gap:10px}}.thumb{{width:100%;max-height:240px;object-fit:contain;border-radius:10px;margin-top:10px;background:rgba(0,0,0,.35)}}.toast{{font-size:13px;color:var(--ok);margin-top:8px;min-height:18px}}.hide{{display:none}}</style></head><body><div class="wrap"><div class="hdr"><div><div class="brand">Veyntic 極速快傳</div><div class="sub">已連線電腦：{safe_name}</div></div><div class="pill" id="netState">區網直連</div></div><div class="tabs"><button class="tab on" id="tabSend" onclick="showTab('send')">傳送到電腦</button><button class="tab" id="tabRecv" onclick="showTab('recv')">從電腦接收 (<span id="shareCnt">0</span>)</button></div><div id="paneSend"><div class="card"><div class="grid2"><div class="drop" onclick="document.getElementById('photoPick').click()"><b>選取照片</b><div style="font-size:12px;color:var(--muted);margin-top:4px">原畫質相簿／相機</div></div><div class="drop alt" onclick="document.getElementById('filePick').click()"><b>選取檔案</b><div style="font-size:12px;color:var(--muted);margin-top:4px">文件、影片、壓縮檔</div></div></div><input id="photoPick" type="file" accept="image/*" multiple style="display:none" onchange="uploadFiles(this.files,this)"><input id="filePick" type="file" multiple style="display:none" onchange="uploadFiles(this.files,this)"><div class="bar" id="upBar"><div id="upFill"></div></div><div class="toast" id="upMsg"></div></div><div class="card"><div style="font-size:13.5px;font-weight:600;margin-bottom:8px">傳送文字／網址到電腦</div><textarea id="txtBox" placeholder="貼上文字或網址，一鍵傳送至電腦…"></textarea><div class="row"><button class="btn sec" onclick="document.getElementById('txtBox').value=''">清空</button><button class="btn" onclick="sendText()">傳送文字</button></div></div></div><div id="paneRecv" class="hide"><div class="card"><div class="row" style="margin-top:0"><div style="font-size:14px;font-weight:600">電腦分享給手機的項目</div><button class="btn sec" style="padding:6px 10px;font-size:12px" onclick="refreshStatus()">重新整理</button></div><div id="shareList" style="margin-top:8px;color:var(--muted);font-size:13px">尚無待領取項目。</div></div></div></div><script>const CODE='{safe_code}';function showTab(w){{document.getElementById('paneSend').className=w==='send'?'':'hide';document.getElementById('paneRecv').className=w==='recv'?'':'hide';document.getElementById('tabSend').className='tab'+(w==='send'?' on':'');document.getElementById('tabRecv').className='tab'+(w==='recv'?' on':'');if(w==='recv')refreshStatus();}}function fmtSize(n){{if(n>=1048576)return (n/1048576).toFixed(2)+' MB';if(n>=1024)return (n/1024).toFixed(1)+' KB';return n+' B';}}function esc(s){{return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}}function uploadOne(f,i,tot){{return new Promise((res,rej)=>{{const x=new XMLHttpRequest();x.open('POST','/api/webdrop/upload?code='+encodeURIComponent(CODE)+'&name='+encodeURIComponent(f.name));x.upload.onprogress=e=>{{if(e.lengthComputable){{const p=Math.round((e.loaded/e.total)*100);document.getElementById('upFill').style.width=p+'%';document.getElementById('upMsg').textContent='傳送第 '+(i+1)+'/'+tot+' 個：'+f.name+' ('+p+'%)';}}}};x.onload=()=>x.status>=200&&x.status<300?res():rej(new Error('HTTP '+x.status));x.onerror=()=>rej(new Error('網路中斷'));x.send(f);}});}}async function uploadFiles(files,inputEl){{if(!files||!files.length)return;document.getElementById('upBar').style.display='block';try{{for(let i=0;i<files.length;i++)await uploadOne(files[i],i,files.length);document.getElementById('upFill').style.width='100%';document.getElementById('upMsg').textContent='✓ 已傳送 '+files.length+' 個項目至電腦！';if(inputEl)inputEl.value='';refreshStatus();}}catch(e){{document.getElementById('upMsg').textContent='傳送失敗：'+e.message;}}}}async function sendText(){{const b=document.getElementById('txtBox'),t=b.value.trim();if(!t)return;try{{const r=await fetch('/api/webdrop/text?code='+encodeURIComponent(CODE),{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{text:t}})}});if(!r.ok)throw new Error('HTTP '+r.status);b.value='';document.getElementById('upMsg').textContent='✓ 文字已傳送至電腦！';}}catch(e){{document.getElementById('upMsg').textContent='傳送失敗：'+e.message;}}}}function copyText(txt){{if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(txt).then(()=>alert('已複製到手機剪貼簿')).catch(()=>prompt('請長按複製：',txt));else prompt('請長按複製：',txt);}}let lastSharesSig='';async function refreshStatus(){{try{{const r=await fetch('/api/webdrop/status?code='+encodeURIComponent(CODE));if(!r.ok)return;const d=await r.json();const shares=d.shares||[];document.getElementById('shareCnt').textContent=shares.length;const sig=JSON.stringify(shares.map(s=>[s.id,s.size,s.title]));if(sig===lastSharesSig)return;lastSharesSig=sig;const sl=document.getElementById('shareList');if(!shares.length){{sl.innerHTML='尚無待領取項目。';return;}}sl.innerHTML=shares.map(s=>{{const isTxt=s.kind==='text'||s.kind==='url';const isImg=s.kind==='image';const dlUrl='/api/webdrop/download?code='+encodeURIComponent(CODE)+'&id='+encodeURIComponent(s.id);const btn=isTxt?'<button class="btn" style="padding:7px 11px;font-size:12.5px" data-copy="'+esc(s.text)+'" onclick="copyText(this.getAttribute(\'data-copy\'))">一鍵複製</button>':'<a class="btn" style="padding:7px 11px;font-size:12.5px" href="'+dlUrl+'">'+(isImg?'下載原圖':'下載')+'</a>';const preview=isImg?'<img class="thumb" src="'+dlUrl+'&inline=1" alt="'+esc(s.title)+'">':'';return '<div class="item"><div class="item-top"><div><div style="font-size:14px;font-weight:600;word-break:break-all">'+esc(s.title)+'</div><div style="font-size:11.5px;color:var(--muted)">'+fmtSize(s.size)+'</div></div>'+btn+'</div>'+preview+'</div>';}}).join('');}}catch(e){{}}}}refreshStatus();setInterval(refreshStatus,3000);</script></body></html>"#
     )
 }
 

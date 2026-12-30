@@ -151,6 +151,11 @@ unsafe fn run_wasapi_loopback_inner(
     let bits_per_sample = fmt.wBitsPerSample;
     let is_float = detect_is_ieee_float(mix_fmt_ptr, &fmt);
 
+    if channels == 0 || sample_rate == 0 {
+        CoTaskMemFree(Some(mix_fmt_ptr as *const _));
+        return Err("偵測到無效的系統音訊格式（聲道數或取樣率為 0）。".to_string());
+    }
+
     // 100ms 緩衝（單位：100ns）
     let hns_buffer_duration: i64 = 1_000_000;
     let init_res = audio_client.Initialize(
@@ -179,7 +184,10 @@ unsafe fn run_wasapi_loopback_inner(
     while !stop_flag.load(Ordering::Relaxed) {
         let mut packet_frames = match capture_client.GetNextPacketSize() {
             Ok(n) => n,
-            Err(_) => break,
+            Err(_) => {
+                let _ = audio_client.Stop();
+                return Err("音訊輸出裝置已變更，請重新開啟即時字幕".to_string());
+            }
         };
 
         if packet_frames == 0 {
@@ -239,7 +247,13 @@ unsafe fn run_wasapi_loopback_inner(
             }
 
             let _ = capture_client.ReleaseBuffer(num_frames);
-            packet_frames = capture_client.GetNextPacketSize().unwrap_or(0);
+            packet_frames = match capture_client.GetNextPacketSize() {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = audio_client.Stop();
+                    return Err("音訊輸出裝置已變更，請重新開啟即時字幕".to_string());
+                }
+            };
         }
     }
 

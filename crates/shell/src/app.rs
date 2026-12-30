@@ -699,9 +699,14 @@ impl App {
         // When does what the pill shows run out?
         let now = Instant::now();
         let ends = [self.st.volume_until, self.st.keyboard_until, self.st.song_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
-        if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
+        if let Some(t) = ends.into_iter().flatten().min() {
             self.cancel(Tick::Pill);
-            self.at(Tick::Pill, t);
+            // 若在繪製完畢後幾毫秒內剛好已到期，仍立即於 1ms 後觸發 Tick::Pill 清理，避免通知膠囊停留不縮回
+            if t > now {
+                self.at(Tick::Pill, t);
+            } else {
+                self.after(Tick::Pill, 1);
+            }
         }
         // Also during a game: a screen that it covers shows no wave, and the others are still looked at.
         let dance = self.visible && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
@@ -902,7 +907,7 @@ impl App {
                 }
             }
             Tick::Limits => {
-                jobs::limits(&self.link, &self.st.cfg.ai);
+                jobs::limits(&self.link, &self.st.cfg.ai, self.st.ext.show_antigravity_quota);
                 self.after(Tick::Limits, if self.st.cfg.bar.zone(Island::Ai).is_some() { 60_000 } else { 600_000 });
             }
             Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
@@ -1580,12 +1585,19 @@ impl App {
             Msg::Loaded(None) => self.say(tr("That did not work"), tr("This file does not hold settings of Smooth")),
             Msg::Loaded(Some(new)) => {
                 self.set(|c| *c = Config { general: smooth_core::config::General { welcomed: c.general.welcomed, ..new.general.clone() }, ..*new });
+                // 同步鎖高通知開關至擴充設定，避免下次重啟被舊值覆蓋
+                if self.ext_rt.settings.pill_lock_height_on_notify != self.st.cfg.alerts.pill_lock_height_on_notify {
+                    self.ext_rt.settings.pill_lock_height_on_notify = self.st.cfg.alerts.pill_lock_height_on_notify;
+                    self.ext_rt.save_settings();
+                }
                 self.say(tr("The settings are loaded"), "");
             }
             Msg::Picked(p) => self.picked(p),
             Msg::ExtUpdateChecked(res) => self.on_ext_update_checked(res),
             Msg::ExtUpdateFailed(err) => self.on_ext_update_failed(err),
             Msg::ExtTransferSent(res) => self.on_ext_transfer_sent(res),
+            Msg::ExtPathPicked(kind, path) => self.on_ext_path_picked(kind, path),
+            Msg::ExtTranslatePos(x, y) => self.on_ext_translate_pos(x, y),
         }
     }
 
@@ -1792,7 +1804,7 @@ impl App {
         self.reserve();
     }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
-    fn reserve(&mut self) {
+    pub(crate) fn reserve(&mut self) {
         let c = &self.st.cfg;
         // Nothing else tells that a window was maximised by its button. A hidden bar at the top has to know it too, to
         // leave the window in front its buttons.
@@ -1939,8 +1951,8 @@ impl App {
         self.apply_non_overlay_rules(front, &behind);
         let hide_seam_ok = taskbar::hidden() && self.st.cfg.bar.edge == Edge::Bottom && !self.run.hands_off;
         for s in &mut self.screens {
-            // What is full screen has no bar next to it.
-            let fills_screen = self.st.wins.iter().any(|w| !w.minimized && wins::fills(w.hwnd, s.m.id));
+            // What is full screen has no bar next to it. 使用 in_sight 排除被桌面遮蔽或位於背景的視窗
+            let fills_screen = in_sight(&self.st.wins, &behind).any(|w| wins::fills(w.hwnd, s.m.id));
             let filled = self.st.cfg.bar.backing == Backing::Filled && !covered.contains(&s.m.id) && fills_screen;
             if std::mem::replace(&mut s.filled, filled) != filled {
                 self.dirty |= topic::VIEW;
@@ -2353,6 +2365,8 @@ impl App {
         (self.st.wifi_ask, self.st.wifi_open, self.st.wifi_forget) = (None, None, None);
         self.st.wifi_show = false;
         self.st.drafts.remove(&Field::WifiPassword);
+        // 關閉面板時一併清除未送出的 Gemini API Key 明文草稿，避免殘留於記憶體
+        self.st.drafts.remove(&Field::GeminiApiKey);
     }
     pub fn close_menu(&mut self) {
         if self.shown.menu.take().is_some() {
@@ -2828,6 +2842,10 @@ impl App {
         self.config_at = at;
         if let Some(c) = Config::changed(&text) {
             self.set(|now| *now = c);
+            if self.ext_rt.settings.pill_lock_height_on_notify != self.st.cfg.alerts.pill_lock_height_on_notify {
+                self.ext_rt.settings.pill_lock_height_on_notify = self.st.cfg.alerts.pill_lock_height_on_notify;
+                self.ext_rt.save_settings();
+            }
             self.unsaved.config = false;
         }
     }

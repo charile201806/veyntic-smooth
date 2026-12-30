@@ -64,7 +64,7 @@ struct OverlayShared {
 pub struct SubtitleOverlay {
     shared: Arc<Mutex<OverlayShared>>,
     running: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SubtitleOverlay {
@@ -106,7 +106,7 @@ impl SubtitleOverlay {
         Self {
             shared,
             running,
-            handle,
+            handle: Mutex::new(handle),
         }
     }
 
@@ -168,15 +168,16 @@ impl SubtitleOverlay {
     /// 重置懸浮字幕條位置至主螢幕底部中央
     pub fn reset_position(&self) {
         let pos = default_overlay_position();
-        let hwnd_raw = if let Ok(mut g) = self.shared.lock() {
+        let (hwnd_raw, cb) = if let Ok(mut g) = self.shared.lock() {
             g.position = pos;
-            if let Some(ref cb) = g.on_position_changed {
-                cb(pos.0, pos.1);
-            }
-            g.hwnd_raw
+            (g.hwnd_raw, g.on_position_changed.clone())
         } else {
             return;
         };
+        // 先釋放 shared 鎖再呼叫外部回呼，避免與外層控制器狀態鎖形成死鎖
+        if let Some(cb) = cb {
+            cb(pos.0, pos.1);
+        }
         post_msg(hwnd_raw, WM_APP_RESET_POS, 0);
     }
 
@@ -189,12 +190,12 @@ impl SubtitleOverlay {
     }
 
     /// 立即關閉並銷毀懸浮字幕視窗
-    pub fn close(&mut self) {
+    pub fn close(&self) {
         self.running.store(false, Ordering::Relaxed);
-        if let Ok(g) = self.shared.lock() {
-            post_msg(g.hwnd_raw, WM_APP_CLOSE, 0);
-        }
-        if let Some(h) = self.handle.take() {
+        let hwnd_raw = self.shared.lock().map(|g| g.hwnd_raw).unwrap_or(0);
+        post_msg(hwnd_raw, WM_APP_CLOSE, 0);
+        let handle = self.handle.lock().ok().and_then(|mut h| h.take());
+        if let Some(h) = handle {
             let _ = h.join();
         }
     }
@@ -312,16 +313,24 @@ fn run_overlay_loop(shared: Arc<Mutex<OverlayShared>>, running: Arc<AtomicBool>)
         };
         let _ = RegisterClassW(&wc);
 
-        let (x, y) = shared
+        let (x, y, edit_mode) = shared
             .lock()
-            .map(|g| g.position)
-            .unwrap_or_else(|_| default_overlay_position());
+            .map(|g| (g.position.0, g.position.1, g.edit_mode))
+            .unwrap_or_else(|_| {
+                let pos = default_overlay_position();
+                (pos.0, pos.1, false)
+            });
 
-        let ex_style = WS_EX_NOACTIVATE
-            | WS_EX_TOPMOST
-            | WS_EX_LAYERED
-            | WS_EX_TOOLWINDOW
-            | WS_EX_TRANSPARENT;
+        // 依初始 edit_mode 決定是否掛載 WS_EX_TRANSPARENT，避免在視窗建立前開啟調整模式卻失效
+        let ex_style = if edit_mode {
+            WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW
+        } else {
+            WS_EX_NOACTIVATE
+                | WS_EX_TOPMOST
+                | WS_EX_LAYERED
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TRANSPARENT
+        };
 
         let shared_ptr = Arc::into_raw(Arc::clone(&shared)) as *const std::ffi::c_void;
         let Ok(hwnd) = CreateWindowExW(
@@ -348,8 +357,20 @@ fn run_overlay_loop(shared: Arc<Mutex<OverlayShared>>, running: Arc<AtomicBool>)
             windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
             shared_ptr as isize,
         );
-        if let Ok(mut g) = shared.lock() {
+        let latest_edit_mode = if let Ok(mut g) = shared.lock() {
             g.hwnd_raw = hwnd.0 as isize;
+            g.edit_mode
+        } else {
+            edit_mode
+        };
+        if latest_edit_mode != edit_mode {
+            let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if latest_edit_mode {
+                ex &= !(WS_EX_TRANSPARENT.0 as isize);
+            } else {
+                ex |= WS_EX_TRANSPARENT.0 as isize;
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
         }
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -451,11 +472,15 @@ unsafe extern "system" fn overlay_wnd_proc(
             let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_ok() && user_ptr != 0 {
                 let shared = &*(user_ptr as *const Mutex<OverlayShared>);
-                if let Ok(mut g) = shared.lock() {
+                let cb = if let Ok(mut g) = shared.lock() {
                     g.position = (rect.left, rect.top);
-                    if let Some(ref cb) = g.on_position_changed {
-                        cb(rect.left, rect.top);
-                    }
+                    g.on_position_changed.clone()
+                } else {
+                    None
+                };
+                // 釋放 shared 鎖後再通知外部座標回呼，徹底根除 AB-BA 死鎖
+                if let Some(cb) = cb {
+                    cb(rect.left, rect.top);
                 }
             }
             LRESULT(0)
@@ -524,6 +549,11 @@ unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) 
         let _ = DeleteDC(mem_dc);
         return;
     };
+    if bits_ptr.is_null() {
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+        return;
+    }
 
     let old_bmp = SelectObject(mem_dc, dib.into());
     let pixels = std::slice::from_raw_parts_mut(

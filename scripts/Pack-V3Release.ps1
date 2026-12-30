@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.9：真正根治三大關鍵 Bug！（1）修復 acts.rs 原本丟棄點擊座標導致點右側時鐘仍跳去左側展開；（2）修復 LocalSend 按「接收」後文字未同步進入 Veyntic「剪貼簿」清單與 120ms 即時複製；（3）完整支援 LocalSend HTTP chunked 分塊上傳，徹底解決手機傳照片／影片截斷成 3876 bytes 問題。"
+    [string]$Changelog = "Veyntic v3.8.0 穩定大修版：一次清零全專案 P0／P1／P2 深度稽核所有 25 項真實 Bug（根治 LocalSend 傳檔鎖死 UI、即時字幕死鎖與 30s 靜音斷線、原生通知隱藏關閉還原與死鎖、非同步檔案對話框、Antigravity AI 額度正式接線、零待機空轉重繪、Web Drop 不再每 3 秒重抓原圖、手動 EPP 不再被覆蓋、緊急工作列完整還原、更新守護自動回滾與安裝品牌統一）。"
 )
 
 $ErrorActionPreference = "Stop"
