@@ -96,6 +96,7 @@ struct LocalSendShared {
     sessions: HashMap<String, ReceiveSession>,
     pending: HashMap<String, Arc<(Mutex<PendingDecision>, Condvar)>>,
     received: Vec<LanReceivedItem>,
+    unseen_received: Vec<LanReceivedItem>,
 }
 
 /// 啟動中的 LocalSend v2 相容服務實例（Drop 或 stop() 時釋放所有執行緒與連接埠）
@@ -145,6 +146,7 @@ impl LocalSendService {
             sessions: HashMap::new(),
             pending: HashMap::new(),
             received: Vec::new(),
+            unseen_received: Vec::new(),
         }));
 
         let mut handles = Vec::new();
@@ -251,6 +253,14 @@ impl LocalSendService {
         self.shared
             .lock()
             .map(|g| g.received.clone())
+            .unwrap_or_default()
+    }
+
+    /// 取出尚未由 UI 處理過的新收件事件（供自動複製剪貼簿與跳出通知）
+    pub fn take_new_received(&self) -> Vec<LanReceivedItem> {
+        self.shared
+            .lock()
+            .map(|mut g| std::mem::take(&mut g.unseen_received))
             .unwrap_or_default()
     }
 
@@ -957,21 +967,23 @@ fn handle_prepare_upload(
         return write_http_json(stream, "403 Forbidden", r#"{"message":"Rejected"}"#);
     }
 
-    // 短純文字特例：preview 即完整內容，直接收下回 204
-    if descriptors.len() == 1 && descriptors[0].file_type.eq_ignore_ascii_case("text/plain") {
+    // 短純文字特例：preview 即完整內容，直接收下回 204（相容 text/plain 與 text）
+    if descriptors.len() == 1
+        && (descriptors[0].file_type.eq_ignore_ascii_case("text/plain")
+            || descriptors[0].file_type.eq_ignore_ascii_case("text"))
+    {
         if let Some(ref preview) = descriptors[0].preview {
             if preview.len() as u64 == descriptors[0].size {
                 if let Ok(mut guard) = shared.lock() {
-                    guard.received.insert(
-                        0,
-                        LanReceivedItem {
-                            sender: sender_alias,
-                            kind: "text".to_string(),
-                            summary: preview.chars().take(60).collect(),
-                            saved_path: None,
-                            text_content: Some(preview.clone()),
-                        },
-                    );
+                    let item = LanReceivedItem {
+                        sender: sender_alias,
+                        kind: "text".to_string(),
+                        summary: preview.chars().take(60).collect(),
+                        saved_path: None,
+                        text_content: Some(preview.clone()),
+                    };
+                    guard.unseen_received.push(item.clone());
+                    guard.received.insert(0, item);
                     guard.received.truncate(20);
                 }
                 return stream.write_all(
@@ -1071,17 +1083,43 @@ fn handle_upload(
     file.flush()?;
     drop(file);
 
-    // 若手機透過 LocalSend 傳送 HEIC / HEIF 照片，依設定自動轉成通用 JPG（保留正確直橫方向）
-    let (final_path, _) = super::image_convert::maybe_convert_incoming_heic_to_jpg(
-        dest_path,
-        &receive_dir,
-        convert_heic,
-    );
+    // 若為 LocalSend 長純文字訊息（帶 preview 的 text/plain 或 text），直接讀取文字交由剪貼簿自動複製
+    let is_text_message = desc.preview.is_some()
+        && (desc.file_type.eq_ignore_ascii_case("text/plain")
+            || desc.file_type.eq_ignore_ascii_case("text"));
+    let received_item = if is_text_message {
+        let text = fs::read_to_string(&dest_path)
+            .ok()
+            .unwrap_or_else(|| desc.preview.clone().unwrap_or_default());
+        let _ = fs::remove_file(&dest_path);
+        LanReceivedItem {
+            sender: sender_alias,
+            kind: "text".to_string(),
+            summary: text.trim().chars().take(60).collect(),
+            saved_path: None,
+            text_content: Some(text),
+        }
+    } else {
+        // 若手機透過 LocalSend 傳送 HEIC / HEIF 照片，依設定自動轉成通用 JPG（保留正確直橫方向）
+        let (final_path, _) = super::image_convert::maybe_convert_incoming_heic_to_jpg(
+            dest_path,
+            &receive_dir,
+            convert_heic,
+        );
 
-    let file_name = final_path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| desc.file_name.clone());
+        let file_name = final_path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| desc.file_name.clone());
+
+        LanReceivedItem {
+            sender: sender_alias,
+            kind: "file".to_string(),
+            summary: file_name,
+            saved_path: Some(final_path),
+            text_content: None,
+        }
+    };
 
     if let Ok(mut guard) = shared.lock() {
         if let Some(sess) = guard.sessions.get_mut(&session_id) {
@@ -1092,16 +1130,8 @@ fn handle_upload(
                 guard.sessions.remove(&session_id);
             }
         }
-        guard.received.insert(
-            0,
-            LanReceivedItem {
-                sender: sender_alias,
-                kind: "file".to_string(),
-                summary: file_name,
-                saved_path: Some(final_path),
-                text_content: None,
-            },
-        );
+        guard.unseen_received.push(received_item.clone());
+        guard.received.insert(0, received_item);
         guard.received.truncate(20);
     }
 

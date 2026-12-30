@@ -76,6 +76,7 @@ struct WebDropState {
     convert_heic_to_jpg: bool,
     items: Vec<WebShareItem>,
     received: Vec<WebDropReceivedEvent>,
+    unseen_received: Vec<WebDropReceivedEvent>,
     failed_auth_by_ip: HashMap<String, Vec<Instant>>,
     next_item_seq: u64,
 }
@@ -137,6 +138,7 @@ impl WebDropServer {
             convert_heic_to_jpg: true,
             items: initial_items,
             received: Vec::new(),
+            unseen_received: Vec::new(),
             failed_auth_by_ip: HashMap::new(),
             next_item_seq: seq,
         }));
@@ -226,6 +228,14 @@ impl WebDropServer {
         if let Ok(mut guard) = self.state.lock() {
             guard.convert_heic_to_jpg = enabled;
         }
+    }
+
+    /// 取出尚未由 UI 處理過的新收件事件（供自動複製剪貼簿與跳出通知）
+    pub fn take_new_received(&self) -> Vec<WebDropReceivedEvent> {
+        self.state
+            .lock()
+            .map(|mut g| std::mem::take(&mut g.unseen_received))
+            .unwrap_or_default()
     }
 
     /// 動態取代目前分享的檔案清單（向下相容）
@@ -921,16 +931,15 @@ fn handle_upload(
         .unwrap_or_else(|| "upload.bin".to_string());
 
     if let Ok(mut guard) = state.lock() {
-        guard.received.insert(
-            0,
-            WebDropReceivedEvent {
-                kind: "file".to_string(),
-                sender: format!("手機網頁 ({})", ip_key),
-                summary: file_name.clone(),
-                saved_path: Some(final_path),
-                text_content: None,
-            },
-        );
+        let ev = WebDropReceivedEvent {
+            kind: "file".to_string(),
+            sender: format!("手機網頁 ({})", ip_key),
+            summary: file_name.clone(),
+            saved_path: Some(final_path),
+            text_content: None,
+        };
+        guard.unseen_received.push(ev.clone());
+        guard.received.insert(0, ev);
         guard.received.truncate(20);
     }
 
@@ -988,16 +997,15 @@ fn handle_text_upload(
 
     let summary: String = text.trim().chars().take(60).collect();
     if let Ok(mut guard) = state.lock() {
-        guard.received.insert(
-            0,
-            WebDropReceivedEvent {
-                kind: "text".to_string(),
-                sender: format!("手機網頁 ({})", ip_key),
-                summary,
-                saved_path: None,
-                text_content: Some(text),
-            },
-        );
+        let ev = WebDropReceivedEvent {
+            kind: "text".to_string(),
+            sender: format!("手機網頁 ({})", ip_key),
+            summary,
+            saved_path: None,
+            text_content: Some(text),
+        };
+        guard.unseen_received.push(ev.clone());
+        guard.received.insert(0, ev);
         guard.received.truncate(20);
     }
 

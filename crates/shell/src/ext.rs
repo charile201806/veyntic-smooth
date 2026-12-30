@@ -10,7 +10,7 @@ use crate::state::*;
 use crate::views::topic;
 use crate::win;
 use smooth_core::edit::TextBox;
-use smooth_platform::{util, wins};
+use smooth_platform::{clipboard, util, wins};
 use std::path::PathBuf;
 use std::sync::Arc;
 use veyntic_ext::ai_quota;
@@ -173,9 +173,30 @@ impl App {
         }
         self.sync_power_snapshot();
 
-        let transfer_snap = self.ext_rt.transfer.lock().ok().and_then(|t| t.is_running().then(|| t.snapshot()));
-        if let Some(snap) = transfer_snap {
+        let transfer_poll = self
+            .ext_rt
+            .transfer
+            .lock()
+            .ok()
+            .and_then(|t| t.is_running().then(|| (t.snapshot(), t.take_new_received())));
+        if let Some((snap, (new_web, new_lan))) = transfer_poll {
             self.apply_transfer_snapshot(snap);
+            for ev in new_web {
+                if let Some(txt) = ev.text_content {
+                    clipboard::write(self.link_host(), &clipboard::Clip::Text(txt));
+                    self.say("收到快傳文字（已自動複製）", &format!("來自 {}：{}", ev.sender, ev.summary));
+                } else {
+                    self.say("收到快傳檔案", &format!("來自 {}：{}", ev.sender, ev.summary));
+                }
+            }
+            for item in new_lan {
+                if let Some(txt) = item.text_content {
+                    clipboard::write(self.link_host(), &clipboard::Clip::Text(txt));
+                    self.say("收到 LocalSend 文字（已自動複製）", &format!("來自 {}：{}", item.sender, item.summary));
+                } else {
+                    self.say("收到 LocalSend 檔案", &format!("來自 {}：{}", item.sender, item.summary));
+                }
+            }
         }
 
         if self.ext_rt.translate.running {
@@ -482,6 +503,39 @@ impl App {
                     self.say("跨裝置快傳", "正在傳送檔案…");
                 }
             }
+            ExtAct::SendTextToPeer(peer_id) => {
+                // 優先傳送「傳文字」輸入框內的文字；若輸入框為空則自動讀取剪貼簿文字直傳 LocalSend 裝置
+                let draft = self.st.draft(Field::TransferText).trim().to_string();
+                let payload = if !draft.is_empty() {
+                    Some(draft)
+                } else {
+                    clipboard::read_text(self.link_host()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+                };
+                if let Some(text) = payload {
+                    let transfer = Arc::clone(&self.ext_rt.transfer);
+                    let link = self.link.clone();
+                    util::thread("localsend-tx-text", move || {
+                        let res = transfer
+                            .lock()
+                            .map_err(|_| "快傳服務鎖定失敗".to_string())
+                            .and_then(|t| t.send_text_to_peer(&peer_id, &text));
+                        link.send(Msg::ExtTransferSent(res));
+                    });
+                    self.st.drafts.insert(Field::TransferText, TextBox::default());
+                    self.st.ext.transfer_text_open = false;
+                    if self.st.field == Some(Field::TransferText) {
+                        self.set_field(None);
+                    }
+                    self.say("跨裝置快傳", "正在透過 LocalSend 傳送文字…");
+                    self.dirty |= topic::VIEW | topic::EDIT;
+                } else {
+                    self.st.ext.transfer_text_open = true;
+                    self.st.drafts.insert(Field::TransferText, TextBox::default());
+                    self.set_field(Some(Field::TransferText));
+                    self.say("跨裝置快傳", "請先在輸入框輸入文字，或先複製文字到剪貼簿後再按「傳文字」");
+                    self.dirty |= topic::VIEW;
+                }
+            }
             ExtAct::AcceptIncoming(sid) => {
                 if let Ok(t) = self.ext_rt.transfer.lock() {
                     t.resolve_incoming_request(&sid, true);
@@ -727,6 +781,9 @@ impl App {
                 if self.st.ext.transfer_text_open {
                     self.st.drafts.insert(Field::TransferText, TextBox::default());
                     self.set_field(Some(Field::TransferText));
+                    if !self.st.ext.transfer_peers.is_empty() {
+                        self.st.ext.transfer_peers_open = true;
+                    }
                 } else if self.st.field == Some(Field::TransferText) {
                     self.set_field(None);
                 }

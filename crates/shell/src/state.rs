@@ -245,6 +245,7 @@ pub enum ExtAct {
     OpenReceiveFolder,
     PickReceiveFolder,
     SendFileToPeer(String),
+    SendTextToPeer(String),
     AcceptIncoming(String),
     RejectIncoming(String),
     ToggleSmartPower,

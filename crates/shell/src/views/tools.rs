@@ -150,7 +150,7 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
         let mut tr_row = r.cut_top(34.0);
         ui.button(tr_row.cut_right(54.0), None, "送出", Kind::Primary, Act::Submit(Field::TransferText));
         tr_row.cut_right(5.0);
-        ui.field(tr_row, Field::TransferText, "輸入要傳到手機的文字或網址（Enter 送出）", None, 12.0);
+        ui.field(tr_row, Field::TransferText, "輸入文字或網址（Enter 加入掃碼，或點下方裝置「傳文字」）", None, 12.0);
     }
 
     // 原地展開 QR Code 點陣（純 Rust 本機產生，高對比白底黑格）
@@ -180,11 +180,19 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
                 ui.p.fill(pr, 9.0, c.well);
                 let mut inner = pr.inset(8.0, 0.0);
                 ui.button(
-                    inner.cut_right(66.0).center(66.0, 22.0),
+                    inner.cut_right(54.0).center(54.0, 22.0),
                     None,
-                    "選檔傳送",
+                    "傳檔案",
                     Kind::Primary,
                     Act::Ext(ExtAct::SendFileToPeer(peer.id.clone())),
+                );
+                inner.cut_right(4.0);
+                ui.button(
+                    inner.cut_right(54.0).center(54.0, 22.0),
+                    None,
+                    "傳文字",
+                    Kind::Normal,
+                    Act::Ext(ExtAct::SendTextToPeer(peer.id.clone())),
                 );
                 inner.cut_right(6.0);
                 let label = format!("{} ({})", peer.alias, peer.ip);

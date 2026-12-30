@@ -58,6 +58,7 @@ pub struct Cargo {
 }
 
 /// Which island a panel grows out of, if it does.
+#[cfg(test)]
 pub fn grows_from(st: &State, w: &What) -> Option<Island> {
     if st.cfg.bar.floating_panels {
         None

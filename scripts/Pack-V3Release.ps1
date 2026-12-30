@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.6：修正點擊右側「時鐘與狀態」區塊開啟首頁／行事曆時從左側動態島跳出的問題（現在一律從點擊的該側島嶼就地展開），並於「外觀」頁加入一鍵開啟 Windows 透明效果快捷按鈕。"
+    [string]$Changelog = "Veyntic v3.7.7：全面補齊跨裝置快傳雙向文字傳送！手機透過 LocalSend 或掃碼網頁傳送文字到電腦後自動複製到剪貼簿並跳出通知；LocalSend 線上裝置清單新增「傳文字」按鈕，可直接傳送輸入框或剪貼簿文字至手機。"
 )
 
 $ErrorActionPreference = "Stop"

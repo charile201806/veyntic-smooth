@@ -198,6 +198,21 @@ impl TransferManager {
         snap
     }
 
+    /// 取出尚未由 UI 處理過的新收件事件（Web Drop 與 LocalSend 雙軌）
+    pub fn take_new_received(&self) -> (Vec<WebDropReceivedEvent>, Vec<LanReceivedItem>) {
+        let web = self
+            .webdrop
+            .as_ref()
+            .map(|wd| wd.take_new_received())
+            .unwrap_or_default();
+        let lan = self
+            .localsend
+            .as_ref()
+            .map(|ls| ls.take_new_received())
+            .unwrap_or_default();
+        (web, lan)
+    }
+
     /// 重新產生 Web Drop 6 位數配對碼
     pub fn regenerate_pairing_code(&mut self) -> Option<String> {
         self.webdrop.as_mut().map(|wd| wd.regenerate_pairing_code())
