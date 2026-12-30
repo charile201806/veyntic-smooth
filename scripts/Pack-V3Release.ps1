@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.7.7：全面補齊跨裝置快傳雙向文字傳送！手機透過 LocalSend 或掃碼網頁傳送文字到電腦後自動複製到剪貼簿並跳出通知；LocalSend 線上裝置清單新增「傳文字」按鈕，可直接傳送輸入框或剪貼簿文字至手機。"
+    [string]$Changelog = "Veyntic v3.7.8：修復 Windows 11 24H2/25H2/26H1（Build 26100+）原生右下角通知橫幅未隱藏問題（新增支援 ShellHost.exe、Xaml_WindowedPopupClass 與 EVENT_OBJECT_UNCLOAKED／NAMECHANGE 事件，並排除誤傷通知中心）。"
 )
 
 $ErrorActionPreference = "Stop"

@@ -1,18 +1,20 @@
-# Veyntic v3.7.7 發行說明
+# Veyntic v3.7.8 發行說明
 
-**版本**：`v3.7.7`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
+**版本**：`v3.7.8`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
 
 ---
 
-## v3.7.7 跨裝置快傳雙向文字完整修復
+## v3.7.8 修復重點
 
-1. **手機 → 電腦傳文字：收到自動複製剪貼簿＋即時通知（LocalSend 與掃碼快傳雙軌）**
-   - 修復先前收到手機傳來的文字後未寫入系統剪貼簿也未跳通知的問題；現在無論透過 **LocalSend App**（含短文字與長純文字）或 **手機掃碼網頁** 傳文字至電腦，都會**立刻自動寫入 Windows 剪貼簿**（可直接 `Ctrl+V` 貼上）並於底部膠囊顯示通知。
-2. **電腦 → 手機傳文字：LocalSend 裝置清單新增一鍵「傳文字」**
-   - 每台在線的 LocalSend 裝置列皆提供 **`[傳文字]`** 與 **`[傳檔案]`** 雙按鈕：點擊 **`[傳文字]`** 會優先直傳「傳文字」輸入框內容，若輸入框空白則自動讀取電腦剪貼簿文字直傳手機；掃碼網頁亦照常支援「傳文字」與「貼上剪貼簿」一鍵複製。
+1. **修復 Windows 11 24H2 / 25H2 / 26H1 原生右下角通知橫幅未隱藏問題**
+   - Windows 11 Build `26100+` 將系統通知宿主由 `ShellExperienceHost.exe` 更名為 **`ShellHost.exe`**，且通知橫幅常採預建後取消隱藏（`EVENT_OBJECT_UNCLOAKED`）方式彈出。
+   - 現已同步支援 `ShellHost.exe` 與 `ShellExperienceHost.exe`、`Windows.UI.Core.CoreWindow` 與 `Xaml_WindowedPopupClass`，同時監聽 `SHOW`／`NAMECHANGE`／`UNCLOAKED` 並嚴格排除「通知中心」本身。
 
 ## 完整包含先前所有更新
+
+- 跨裝置快傳雙向文字傳送（手機傳文字自動複製剪貼簿＋LocalSend 裝置清單一鍵「傳文字」）。
+- 右側時鐘點擊就地從右側展開首頁／行事曆（不再從左側跳出）、外觀頁一鍵開啟 Windows 透明效果、獨立「搜尋」圓角膠囊島嶼、LocalSend 自動帶入電腦名稱 `Veyntic (<電腦名稱>)`。
 
 - 右側時鐘點擊就地從右側展開首頁／行事曆、外觀頁一鍵開啟 Windows 透明效果、獨立「搜尋」圓角膠囊島嶼、LocalSend 自動帶入電腦名稱 `Veyntic (<電腦名稱>)`。
 

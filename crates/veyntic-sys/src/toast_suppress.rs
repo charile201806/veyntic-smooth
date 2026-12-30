@@ -17,19 +17,26 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClassNameW, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, PostThreadMessageW, ShowWindow, TranslateMessage,
-    EVENT_OBJECT_SHOW, MSG, OBJID_WINDOW, SW_HIDE, WINEVENT_OUTOFCONTEXT,
+    GetWindowThreadProcessId, PostThreadMessageW, SetWindowPos, ShowWindow, TranslateMessage,
+    EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, MSG, OBJID_WINDOW,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_QUIT,
 };
 
 /// 判斷視窗是否為 Windows 原生右下角通知橫幅（純邏輯，利於單元測試）
+/// - 支援舊版 Windows 10/11 的 `ShellExperienceHost.exe`，以及 Windows 11 24H2/25H2/26H1（Build 26100+）改名後的 `ShellHost.exe`。
+/// - 嚴格排除「通知中心／快速設定／開始選單」等非橫幅系統面板。
 pub fn is_native_toast_banner(exe_name: &str, class_name: &str, title: &str) -> bool {
     let exe = exe_name.trim();
-    if !exe.eq_ignore_ascii_case("ShellExperienceHost.exe") {
+    if !exe.eq_ignore_ascii_case("ShellExperienceHost.exe")
+        && !exe.eq_ignore_ascii_case("ShellHost.exe")
+    {
         return false;
     }
     let cls = class_name.trim();
-    if !cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+    if !cls.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+        && !cls.eq_ignore_ascii_case("Xaml_WindowedPopupClass")
+    {
         return false;
     }
     let t = title.trim();
@@ -37,6 +44,9 @@ pub fn is_native_toast_banner(exe_name: &str, class_name: &str, title: &str) -> 
         return false;
     }
     let lower = t.to_ascii_lowercase();
+    if lower.contains("notification center") || t.contains("通知中心") {
+        return false;
+    }
     lower.contains("new notification")
         || lower.contains("toast")
         || t.contains("新通知")
@@ -124,16 +134,14 @@ fn run_hook_loop(enabled: Arc<AtomicBool>, tid_slot: Arc<AtomicU32>) {
             return;
         }
 
-        let hook = SetWinEventHook(
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_SHOW,
-            None,
-            Some(on_object_show),
-            0,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        );
-        if hook.is_invalid() {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        // 同時監聽 SHOW、NAMECHANGE 與 UNCLOAKED：Windows 11 24H2+ 的 ShellHost.exe 通知視窗常採預建後取消隱藏（UNCLOAKED）方式彈出
+        let hooks = [
+            SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_object_show), 0, 0, flags),
+            SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, None, Some(on_object_show), 0, 0, flags),
+            SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, None, Some(on_object_show), 0, 0, flags),
+        ];
+        if hooks.iter().all(|h| h.is_invalid()) {
             tid_slot.store(0, Ordering::SeqCst);
             return;
         }
@@ -144,7 +152,11 @@ fn run_hook_loop(enabled: Arc<AtomicBool>, tid_slot: Arc<AtomicU32>) {
             DispatchMessageW(&msg);
         }
 
-        let _ = UnhookWinEvent(hook);
+        for hook in hooks {
+            if !hook.is_invalid() {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
         tid_slot.store(0, Ordering::SeqCst);
     }
 }
@@ -162,7 +174,9 @@ unsafe extern "system" fn on_object_show(
         return;
     }
     let class_name = query_window_class(hwnd);
-    if !class_name.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow") {
+    if !class_name.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+        && !class_name.eq_ignore_ascii_case("Xaml_WindowedPopupClass")
+    {
         return;
     }
     let title = query_window_title(hwnd);
@@ -186,6 +200,15 @@ unsafe extern "system" fn on_object_show(
             size_of::<u32>() as u32,
         );
         let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+        );
     }
 }
 
@@ -226,6 +249,23 @@ mod tests {
             "shellexperiencehost.exe",
             "Windows.UI.Core.CoreWindow",
             "新通知"
+        ));
+        // Windows 11 24H2/25H2/26H1（Build 26100+）使用 ShellHost.exe
+        assert!(is_native_toast_banner(
+            "ShellHost.exe",
+            "Windows.UI.Core.CoreWindow",
+            "新通知"
+        ));
+        assert!(is_native_toast_banner(
+            "ShellHost.exe",
+            "Xaml_WindowedPopupClass",
+            "New notification"
+        ));
+        // 不得隱藏「通知中心」本身
+        assert!(!is_native_toast_banner(
+            "ShellHost.exe",
+            "Windows.UI.Core.CoreWindow",
+            "通知中心"
         ));
         // 必須忽略一般程式與其他 ShellExperienceHost 視窗（如音量／開始選單）
         assert!(!is_native_toast_banner(
