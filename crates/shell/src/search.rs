@@ -213,6 +213,17 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     sort(&mut v);
     v
 }
+/// 依據檔名或完整路徑反查內建系統工具的顯示名稱、完整路徑與圖示。
+pub fn tool_info(name_or_path: &str) -> Option<(String, String, char)> {
+    let file = name_or_path.rsplit(['\\', '/']).next().unwrap_or(name_or_path);
+    if file.eq_ignore_ascii_case("taskmgr.exe") {
+        return Some((tr("Task Manager").into(), smooth_platform::util::system("taskmgr.exe"), g::SPEED));
+    }
+    PAGES.iter().find(|p| !p.2.contains(':') && file.eq_ignore_ascii_case(p.2)).map(|p| {
+        (tr(p.0).into(), smooth_platform::util::system(p.2), p.3)
+    })
+}
+
 /// The name a result is remembered by when it is chosen: apps, tools and pages of the settings. What is typed to find
 /// anything else, the web above all, is nobody's business and is not written down.
 pub fn habit(h: &Hit) -> Option<&str> {

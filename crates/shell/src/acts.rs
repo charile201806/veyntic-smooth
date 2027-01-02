@@ -629,6 +629,14 @@ impl App {
         wins::activate(w);
     }
     fn launch(&mut self, id: String, admin: bool) {
+        if self.panel() == Some(&What::Start)
+            && (!self.st.draft(Field::Search).trim().is_empty() || self.st.habits.has_recent(&format!("app:{id}")))
+        {
+            let title = self.st.app_name(&id);
+            self.st.habits.record_recent(&title, "", &format!("app:{id}"), util::now());
+            self.unsaved.habits = true;
+            self.after(Tick::Save, 500);
+        }
         self.expect();
         self.close(false);
         self.starts(&id);
@@ -685,25 +693,45 @@ impl App {
     pub fn chose(&mut self, h: &Hit) {
         let now = util::now();
         let typed = self.st.draft(Field::Search).to_string();
+        let mut changed = false;
         if let Some(what) = crate::search::habit(h) {
             self.st.habits.learn(&typed, what, now);
+            changed = true;
         }
-        // 同步寫入「最近搜尋」，未輸入前仿 Windows 原生搜尋優先顯示
-        let (target, sub) = match &h.act {
-            Act::Launch(id) => (format!("app:{id}"), h.kind.to_string()),
-            Act::Url(u) => (format!("url:{u}"), if h.sub.is_empty() { h.kind.to_string() } else { h.sub.clone() }),
-            _ => {
-                let q = typed.trim();
-                if q.is_empty() {
-                    return;
-                }
-                (format!("query:{q}"), h.kind.to_string())
+        // 最近搜尋僅記錄「有點開的程式」，不記錄搜尋關鍵字或網頁搜尋。
+        let recent = match &h.act {
+            Act::Launch(id) | Act::Admin(id) => {
+                let name = self.st.app_name(id);
+                let title = if name.is_empty() { h.title.clone() } else { name };
+                Some((title, h.kind.to_string(), format!("app:{id}")))
             }
+            Act::Url(u) => {
+                let lower = u.to_ascii_lowercase();
+                let is_web_or_settings = lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("ms-settings:")
+                    || lower.starts_with("shell:::")
+                    || lower.starts_with("windowsdefender:");
+                if crate::search::tool_info(u).is_some()
+                    || (!is_web_or_settings && (lower.ends_with(".exe") || lower.ends_with(".msc")))
+                {
+                    let sub = if h.sub.is_empty() { h.kind.to_string() } else { h.sub.clone() };
+                    Some((h.title.clone(), sub, format!("url:{u}")))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
-        self.st.habits.record_recent(&h.title, &sub, &target, now);
-        self.unsaved.habits = true;
-        self.after(Tick::Save, 500);
-        self.dirty |= topic::SEARCH;
+        if let Some((title, sub, target)) = recent {
+            self.st.habits.record_recent(&title, &sub, &target, now);
+            changed = true;
+        }
+        if changed {
+            self.unsaved.habits = true;
+            self.after(Tick::Save, 500);
+            self.dirty |= topic::SEARCH;
+        }
     }
     fn todos_changed(&mut self) {
         self.unsaved.todos = true;

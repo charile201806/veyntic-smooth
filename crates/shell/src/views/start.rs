@@ -29,12 +29,81 @@ fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
 }
 
-fn recent_searches(st: &State) -> Vec<smooth_core::habits::RecentSearch> {
-    if st.cfg.search.recent {
-        st.habits.recent_searches(6)
-    } else {
-        vec![]
+struct RecentItem {
+    target: String,
+    title: String,
+    icon: IconRef,
+    act: Act,
+    alt: Act,
+}
+
+fn recent_searches(st: &State) -> Vec<RecentItem> {
+    if !st.cfg.search.recent {
+        return vec![];
     }
+    let mut out = Vec::new();
+    for item in st.habits.recent_searches(12) {
+        let resolved = if let Some(id) = item.target.strip_prefix("app:") {
+            if let Some(a) = st.app(id) {
+                Some(RecentItem {
+                    target: item.target.clone(),
+                    title: a.name.clone(),
+                    icon: IconRef::App(id.into()),
+                    act: Act::Launch(id.into()),
+                    alt: Act::Open(What::Menu(Menu::StartApp(id.into()))),
+                })
+            } else if !item.title.is_empty()
+                && (st.apps.is_empty() || st.names.contains_key(id) || id.contains(":\\"))
+            {
+                Some(RecentItem {
+                    target: item.target.clone(),
+                    title: item.title,
+                    icon: IconRef::App(id.into()),
+                    act: Act::Launch(id.into()),
+                    alt: Act::Open(What::Menu(Menu::StartApp(id.into()))),
+                })
+            } else {
+                None
+            }
+        } else if let Some(u) = item.target.strip_prefix("url:") {
+            if let Some((name, full_path, glyph)) = crate::search::tool_info(u) {
+                Some(RecentItem {
+                    target: item.target,
+                    title: name,
+                    icon: IconRef::Glyph(glyph),
+                    act: Act::Url(full_path),
+                    alt: Act::None,
+                })
+            } else {
+                let lower = u.to_ascii_lowercase();
+                if u.contains(":\\") && (lower.ends_with(".exe") || lower.ends_with(".msc")) {
+                    let title = if !item.title.is_empty() {
+                        item.title
+                    } else {
+                        smooth_platform::util::file_stem(u)
+                    };
+                    Some(RecentItem {
+                        target: item.target.clone(),
+                        title,
+                        icon: IconRef::File(u.into()),
+                        act: Act::Url(u.into()),
+                        alt: Act::None,
+                    })
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(r) = resolved {
+            out.push(r);
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
@@ -120,31 +189,13 @@ pub fn body(ui: &mut Ui) {
         for row in rs.chunks(2) {
             for (item, mut r) in row.iter().zip(a.cut_top(46.0).columns(2, 6.0)) {
                 r = r.inset(2.0, 2.0);
-                let (title, icon, act, alt) = if let Some(id) = item.target.strip_prefix("app:") {
-                    let display = st.app_name(id);
-                    let label = if display.is_empty() { item.title.clone() } else { display };
-                    (label, IconRef::App(id.into()), Act::Launch(id.into()), Act::Open(What::Menu(Menu::StartApp(id.into()))))
-                } else if let Some(u) = item.target.strip_prefix("url:") {
-                    let ic = if u.contains(":\\") {
-                        IconRef::File(u.into())
-                    } else if u.starts_with("ms-settings:") {
-                        IconRef::Glyph(g::SETTINGS)
-                    } else {
-                        IconRef::Glyph(g::GLOBE)
-                    };
-                    (item.title.clone(), ic, Act::Url(u.into()), Act::None)
-                } else if let Some(q) = item.target.strip_prefix("query:") {
-                    (q.to_string(), IconRef::Glyph(g::SEARCH), Act::Ext(ExtAct::FillSearchQuery(q.into())), Act::None)
-                } else {
-                    (item.title.clone(), IconRef::Glyph(g::SEARCH), Act::Ext(ExtAct::FillSearchQuery(item.title.clone())), Act::None)
-                };
                 let rm = r.cut_right(26.0);
                 ui.icon_button(rm.center(22.0, 22.0), g::CLOSE, "移除", Act::Ext(ExtAct::RemoveRecentSearch(item.target.clone()))).tip = Some("從最近搜尋移除".into());
-                ui.spot(r, &title, 12.0, act).alt = alt;
+                ui.spot(r, &item.title, 12.0, item.act.clone()).alt = item.alt.clone();
                 r.cut_left(8.0);
-                ui.picture(&icon, r.cut_left(26.0).center(24.0, 24.0));
+                ui.picture(&item.icon, r.cut_left(26.0).center(24.0, 24.0));
                 r.cut_left(8.0);
-                ui.text(&title, r, 12.5, 400, c.text);
+                ui.text(&item.title, r, 12.5, 400, c.text);
             }
         }
     }

@@ -2546,11 +2546,6 @@ impl App {
                 });
                 self.say("OCR 表格辨識", "框選表格後結果將自動複製至剪貼簿");
             }
-            ExtAct::FillSearchQuery(q) => {
-                self.st.drafts.insert(Field::Search, TextBox::new(&q));
-                self.set_field(Some(Field::Search));
-                self.edited(Field::Search);
-            }
             ExtAct::RemoveRecentSearch(target) => {
                 self.st.habits.remove_recent(&target);
                 self.unsaved.habits = true;

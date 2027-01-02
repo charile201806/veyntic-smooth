@@ -435,7 +435,6 @@ pub enum ExtAct {
     ScreenOcrTableCapture(bool),
     ExportTodayWorklog,
     // 仿原生搜尋：最近搜尋互動動作
-    FillSearchQuery(String),
     RemoveRecentSearch(String),
     ClearRecentSearches,
 }

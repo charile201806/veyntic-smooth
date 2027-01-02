@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.9.1：搜尋尚未輸入前顯示「最近搜尋」區塊（仿 Windows 原生搜尋，支援去重置頂、單筆移除與一鍵清除，並相容舊版紀錄自動回退）；修正從搜尋開啟 PowerShell／PowerShell 7／CMD 預設工作目錄改回 C:\Windows\System32（不再繼承 Smooth／Veyntic 自身資料夾）。"
+    [string]$Changelog = "Veyntic v3.9.2：修正「最近搜尋」僅顯示曾經從搜尋點開的程式（附真實程式名稱與圖示），不再顯示搜尋關鍵字、網頁搜尋詞或誤判 AUMID；修正按下「清除」後不會被舊紀錄回退復活。"
 )
 
 $ErrorActionPreference = "Stop"
