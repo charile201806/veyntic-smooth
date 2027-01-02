@@ -1,7 +1,17 @@
-# Veyntic v3.9.0 發行說明
+# Veyntic v3.9.1 發行說明
 
-**版本**：`v3.9.0`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
+**版本**：`v3.9.1`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
+
+---
+
+## v3.9.1 搜尋體驗改善
+
+1. **搜尋未輸入前顯示「最近搜尋」（仿 Windows 原生搜尋）**
+   - 打開搜尋／開始面板尚未輸入關鍵字時，於最上方顯示 2 欄最多 6 筆的「最近搜尋」清單（支援圖示顯示、點擊直接啟動／填入搜尋詞、單筆 `×` 移除與右上角「清除」按鈕）。
+   - 持久化儲存於 `habits.json`（向下相容舊格式，首次升級會自動從既有 `picks` 轉換最近紀錄），保留上限 12 筆並自動去重置頂。
+2. **修正從搜尋開啟 PowerShell 預設工作目錄改回 `C:\Windows\System32`**
+   - 透過搜尋或開始功能表啟動 `powershell.exe`、`powershell_ise.exe`、`pwsh.exe`、`cmd.exe`（含一般啟動與 `Ctrl+Enter` 系統管理員啟動）以及無實體父目錄之 URI／AppsFolder 項目時，強制指定系統目錄 `C:\Windows\System32` 為 `ShellExecuteW` 的 `lpDirectory`，不再繼承 Smooth／Veyntic 所在資料夾。
 
 ---
 

@@ -368,22 +368,51 @@ pub fn open(target: &str) -> bool {
     run(target, "", false)
 }
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
-    let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = resolve_launch_dir(target, &system_dir());
+    run_in_dir(target, args, &dir, admin)
+}
+/// 以明確工作目錄啟動程式，避免子程序（特別是 PowerShell／CMD）繼承 Veyntic 自身資料夾。
+pub fn run_in_dir(target: &str, args: &str, dir: &str, admin: bool) -> bool {
     unsafe {
         let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
         r.0 as isize > 32
     }
 }
+/// 判斷目標程式或捷徑識別碼是否為命令列 Shell（PowerShell / PowerShell 7 / CMD）。
+pub fn is_shell_program(target: &str) -> bool {
+    let low = target.to_ascii_lowercase();
+    let file = low.rsplit(['\\', '/']).next().unwrap_or(&low);
+    matches!(file, "powershell.exe" | "powershell_ise.exe" | "pwsh.exe" | "cmd.exe")
+        || low.contains("windowspowershell")
+        || low.contains("\\powershell.exe")
+        || low.contains("\\pwsh.exe")
+        || low.contains("\\cmd.exe")
+}
+/// 決定啟動程式時的預設工作目錄：Shell 或無實體父目錄者固定使用系統目錄（`C:\Windows\System32`）。
+pub fn resolve_launch_dir(target: &str, sys_dir: &str) -> String {
+    if is_shell_program(target) {
+        return sys_dir.to_string();
+    }
+    std::path::Path::new(target)
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| sys_dir.to_string())
+}
 /// Open a file with the program that changes such files.
 pub fn edit(path: &str) -> bool {
     unsafe { ShellExecuteW(None, w!("edit"), &HSTRING::from(path), None, None, SW_SHOWNORMAL).0 as isize > 32 }
 }
+/// 回傳 Windows 系統目錄（例如 `C:\Windows\System32`）。
+pub fn system_dir() -> String {
+    let mut b = [0u16; 260];
+    unsafe { GetSystemDirectoryW(Some(&mut b)) };
+    text(&b)
+}
 /// The full path of a program that comes with Windows. By its name alone Windows would look next to our own file first,
 /// and that may still be in the folder for downloads.
 pub fn system(name: &str) -> String {
-    let mut b = [0u16; 260];
-    unsafe { GetSystemDirectoryW(Some(&mut b)) };
-    format!("{}\\{name}", text(&b))
+    format!("{}\\{name}", system_dir())
 }
 /// Explorer is the one that lies elsewhere.
 pub fn explorer() -> String {
@@ -582,6 +611,17 @@ mod tests {
         }
         assert_eq!(super::on_path("cmd.exe").and_then(|p| p.file_name().map(|n| n.to_os_string())), Some("cmd.exe".into()));
         assert_eq!(super::on_path("no-such-program.exe"), None);
+    }
+    #[test]
+    fn resolves_shell_programs_to_system_directory() {
+        let sys = r"C:\Windows\System32";
+        assert!(super::is_shell_program(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
+        assert!(super::is_shell_program(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+        assert!(super::is_shell_program("cmd.exe"));
+        assert!(super::is_shell_program(r"shell:AppsFolder\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"));
+        assert_eq!(super::resolve_launch_dir(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", sys), sys);
+        assert_eq!(super::resolve_launch_dir("ms-settings:display", sys), sys);
+        assert_eq!(super::resolve_launch_dir(r"C:\Windows\System32\notepad.exe", sys), sys);
     }
     #[test]
     fn sums() {

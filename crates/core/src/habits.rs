@@ -12,11 +12,26 @@ struct Pick {
     last: i64,
 }
 
+/// 仿 Windows 原生搜尋的「最近搜尋」紀錄項目。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentSearch {
+    pub title: String,
+    #[serde(default)]
+    pub sub: String,
+    /// 目標識別：`app:<id>`、`url:<url_or_path>` 或 `query:<text>`
+    pub target: String,
+    pub last: i64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Habits {
     picks: Vec<Pick>,
+    recent_queries: Vec<RecentSearch>,
 }
+
+/// 最近搜尋保留上限。
+const MOST_RECENT: usize = 12;
 
 /// More than anyone types in earnest; the ones not used for the longest go first.
 const MOST: usize = 400;
@@ -73,6 +88,69 @@ impl Habits {
         }
         out
     }
+
+    /// 記錄一筆最近搜尋（依 `target` 不分大小寫去重並置頂，保留最多 12 筆）。
+    pub fn record_recent(&mut self, title: &str, sub: &str, target: &str, now: i64) {
+        let title = title.trim();
+        let target = target.trim();
+        if title.is_empty() || target.is_empty() || title.len().max(target.len()) > LONGEST {
+            return;
+        }
+        self.recent_queries.retain(|r| !r.target.eq_ignore_ascii_case(target));
+        self.recent_queries.insert(
+            0,
+            RecentSearch {
+                title: title.to_string(),
+                sub: sub.trim().to_string(),
+                target: target.to_string(),
+                last: now,
+            },
+        );
+        self.recent_queries.sort_by_key(|r| std::cmp::Reverse(r.last));
+        self.recent_queries.truncate(MOST_RECENT);
+    }
+
+    /// 取得最近搜尋清單（若尚無新格式紀錄，自動自舊 `picks` 回退轉換）。
+    pub fn recent_searches(&self, limit: usize) -> Vec<RecentSearch> {
+        if !self.recent_queries.is_empty() {
+            return self.recent_queries.iter().take(limit).cloned().collect();
+        }
+        let mut fallback: Vec<&Pick> = self.picks.iter().collect();
+        fallback.sort_by_key(|p| std::cmp::Reverse(p.last));
+        let mut out = Vec::new();
+        for p in fallback {
+            let is_url = p.what.contains(':') || p.what.ends_with(".exe") || p.what.ends_with(".msc");
+            let target = if is_url { format!("url:{}", p.what) } else { format!("app:{}", p.what) };
+            if out.iter().any(|r: &RecentSearch| r.target.eq_ignore_ascii_case(&target)) {
+                continue;
+            }
+            out.push(RecentSearch {
+                title: p.typed.clone(),
+                sub: String::new(),
+                target,
+                last: p.last,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    /// 移除單筆最近搜尋。
+    pub fn remove_recent(&mut self, target: &str) {
+        let before = self.recent_queries.len();
+        self.recent_queries.retain(|r| !r.target.eq_ignore_ascii_case(target));
+        if before == 0 {
+            let raw = target.strip_prefix("app:").or_else(|| target.strip_prefix("url:")).unwrap_or(target);
+            self.picks.retain(|p| !p.what.eq_ignore_ascii_case(raw));
+        }
+    }
+
+    /// 清空全部最近搜尋。
+    pub fn clear_recent(&mut self) {
+        self.recent_queries.clear();
+    }
 }
 
 #[cfg(test)]
@@ -114,5 +192,32 @@ mod tests {
         }
         assert_eq!(h.picks.len(), MOST);
         assert!(h.picks.iter().all(|p| p.last < 999));
+    }
+    #[test]
+    fn recent_searches_dedup_cap_remove_clear_and_fallback() {
+        let mut h = Habits::default();
+        // 舊版 picks 回退轉換
+        h.learn("powershell", "powershell.exe", 5);
+        let fb = h.recent_searches(6);
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].target, "url:powershell.exe");
+
+        // 新紀錄去重置頂與上限 12 筆
+        for i in 0..15 {
+            h.record_recent(&format!("項目{i}"), "應用程式", &format!("app:id{i}"), 100 + i);
+        }
+        assert_eq!(h.recent_searches(20).len(), MOST_RECENT);
+        assert_eq!(h.recent_searches(1)[0].title, "項目14");
+
+        // 重複項目更新時間置頂
+        h.record_recent("項目5新", "應用程式", "APP:id5", 999);
+        assert_eq!(h.recent_searches(1)[0].title, "項目5新");
+
+        // 單筆移除與清空
+        h.remove_recent("app:id5");
+        assert!(h.recent_searches(20).iter().all(|r| r.target != "app:id5"));
+        h.clear_recent();
+        h.picks.clear();
+        assert!(h.recent_searches(6).is_empty());
     }
 }

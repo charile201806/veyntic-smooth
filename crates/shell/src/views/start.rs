@@ -29,6 +29,14 @@ fn searching(st: &State) -> bool {
     !st.draft(Field::Search).trim().is_empty()
 }
 
+fn recent_searches(st: &State) -> Vec<smooth_core::habits::RecentSearch> {
+    if st.cfg.search.recent {
+        st.habits.recent_searches(6)
+    } else {
+        vec![]
+    }
+}
+
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if searching(st) {
         let list = (st.results.len().min(ROWS) as f32 * ROW).max(CARD + 3.0 * LINE);
@@ -36,11 +44,15 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         let list = st.results.iter().take(ROWS).map(|h| CARD + h.more.len() as f32 * LINE).fold(list, f32::max);
         return (800.0f32.min(ctx.w - 24.0), PAD + 48.0 + 12.0 + list + 12.0 + 20.0 + PAD);
     }
+    let rs = recent_searches(st).len().div_ceil(2) as f32;
     let pins = pinned(st).len().div_ceil(COLS).clamp(1, 3) as f32;
     let recent = if st.cfg.search.recent { st.recent.len().min(6).div_ceil(2) as f32 } else { 0.0 };
-    // Pins, recent files and the beginning of all apps, so that it is clear there is more below.
+    // 最近搜尋置頂，下方接著已釘選、最近檔案與所有應用程式。
     let apps = if listed(st).is_empty() { 0.0 } else { 34.0 + 2.4 * TILE };
-    let list = 30.0 + pins * TILE + if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 } + apps;
+    let list = if rs > 0.0 { 34.0 + rs * 46.0 } else { 0.0 }
+        + 30.0 + pins * TILE
+        + if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 }
+        + apps;
     (640.0, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
 }
 
@@ -55,7 +67,9 @@ pub fn draw(ui: &mut Ui) {
     }
     let mut foot = a.cut_bottom(40.0);
     a.cut_bottom(10.0);
-    let list = 30.0
+    let rs = recent_searches(st).len();
+    let list = if rs > 0 { 34.0 + rs.div_ceil(2) as f32 * 46.0 } else { 0.0 }
+        + 30.0
         + pinned(st).len().div_ceil(COLS).max(1) as f32 * TILE
         + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 }
         + if listed(st).is_empty() { 0.0 } else { 34.0 + listed(st).len().div_ceil(COLS) as f32 * TILE };
@@ -97,6 +111,43 @@ fn tile(ui: &mut Ui, r: Rect, id: &str, name: &str) {
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
+    // 仿 Windows 原生搜尋：尚未輸入關鍵字時於最上方顯示「最近搜尋」
+    let rs = recent_searches(st);
+    if !rs.is_empty() {
+        let mut hdr = a.cut_top(34.0).inset(6.0, 0.0);
+        ui.button(hdr.cut_right(48.0).center(46.0, 22.0), None, "清除", Kind::Quiet, Act::Ext(ExtAct::ClearRecentSearches));
+        ui.text("最近搜尋", hdr, 13.0, 600, c.dim);
+        for row in rs.chunks(2) {
+            for (item, mut r) in row.iter().zip(a.cut_top(46.0).columns(2, 6.0)) {
+                r = r.inset(2.0, 2.0);
+                let (title, icon, act, alt) = if let Some(id) = item.target.strip_prefix("app:") {
+                    let display = st.app_name(id);
+                    let label = if display.is_empty() { item.title.clone() } else { display };
+                    (label, IconRef::App(id.into()), Act::Launch(id.into()), Act::Open(What::Menu(Menu::StartApp(id.into()))))
+                } else if let Some(u) = item.target.strip_prefix("url:") {
+                    let ic = if u.contains(":\\") {
+                        IconRef::File(u.into())
+                    } else if u.starts_with("ms-settings:") {
+                        IconRef::Glyph(g::SETTINGS)
+                    } else {
+                        IconRef::Glyph(g::GLOBE)
+                    };
+                    (item.title.clone(), ic, Act::Url(u.into()), Act::None)
+                } else if let Some(q) = item.target.strip_prefix("query:") {
+                    (q.to_string(), IconRef::Glyph(g::SEARCH), Act::Ext(ExtAct::FillSearchQuery(q.into())), Act::None)
+                } else {
+                    (item.title.clone(), IconRef::Glyph(g::SEARCH), Act::Ext(ExtAct::FillSearchQuery(item.title.clone())), Act::None)
+                };
+                let rm = r.cut_right(26.0);
+                ui.icon_button(rm.center(22.0, 22.0), g::CLOSE, "移除", Act::Ext(ExtAct::RemoveRecentSearch(item.target.clone()))).tip = Some("從最近搜尋移除".into());
+                ui.spot(r, &title, 12.0, act).alt = alt;
+                r.cut_left(8.0);
+                ui.picture(&icon, r.cut_left(26.0).center(24.0, 24.0));
+                r.cut_left(8.0);
+                ui.text(&title, r, 12.5, 400, c.text);
+            }
+        }
+    }
     ui.text(tr("Pinned"), a.cut_top(30.0).inset(6.0, 0.0), 13.0, 600, c.dim);
     let pins = pinned(st);
     if pins.is_empty() {

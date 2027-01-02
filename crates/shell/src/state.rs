@@ -434,6 +434,10 @@ pub enum ExtAct {
     StashAiAssist(u64, bool),
     ScreenOcrTableCapture(bool),
     ExportTodayWorklog,
+    // 仿原生搜尋：最近搜尋互動動作
+    FillSearchQuery(String),
+    RemoveRecentSearch(String),
+    ClearRecentSearches,
 }
 
 /// Veyntic 擴充功能的介面狀態快照。

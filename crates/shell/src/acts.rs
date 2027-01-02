@@ -683,12 +683,27 @@ impl App {
     }
     /// Remember what was picked for what was typed.
     pub fn chose(&mut self, h: &Hit) {
+        let now = util::now();
+        let typed = self.st.draft(Field::Search).to_string();
         if let Some(what) = crate::search::habit(h) {
-            let typed = self.st.draft(Field::Search).to_string();
-            self.st.habits.learn(&typed, what, util::now());
-            self.unsaved.habits = true;
-            self.after(Tick::Save, 500);
+            self.st.habits.learn(&typed, what, now);
         }
+        // 同步寫入「最近搜尋」，未輸入前仿 Windows 原生搜尋優先顯示
+        let (target, sub) = match &h.act {
+            Act::Launch(id) => (format!("app:{id}"), h.kind.to_string()),
+            Act::Url(u) => (format!("url:{u}"), if h.sub.is_empty() { h.kind.to_string() } else { h.sub.clone() }),
+            _ => {
+                let q = typed.trim();
+                if q.is_empty() {
+                    return;
+                }
+                (format!("query:{q}"), h.kind.to_string())
+            }
+        };
+        self.st.habits.record_recent(&h.title, &sub, &target, now);
+        self.unsaved.habits = true;
+        self.after(Tick::Save, 500);
+        self.dirty |= topic::SEARCH;
     }
     fn todos_changed(&mut self) {
         self.unsaved.todos = true;

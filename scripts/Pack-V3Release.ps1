@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.9.0：一次落地 38 項高可行性桌面效率與系統擴充功能（自然語言定時提醒、重複待辦與子任務、剪貼簿 AI 摘要／翻譯、離線 QR 浮窗、OCR 表格偵測轉 MD/CSV、簡報聚光燈與螢幕畫筆、純 Rust 白噪音、迷你封面／麥克風紅點／倒數角標、寬螢幕三分五分、Boss Key、跨螢幕游標跳躍、快傳依副檔名分類、Web Drop 深淺色 PWA、圖片壓縮 KB 與九宮格切圖、台灣農曆倒數、設定 Undo 與一鍵備份），並補完 3 處核心接線、修復 5 項深度 BUG 與清零全部編譯警告。"
+    [string]$Changelog = "Veyntic v3.9.1：搜尋尚未輸入前顯示「最近搜尋」區塊（仿 Windows 原生搜尋，支援去重置頂、單筆移除與一鍵清除，並相容舊版紀錄自動回退）；修正從搜尋開啟 PowerShell／PowerShell 7／CMD 預設工作目錄改回 C:\Windows\System32（不再繼承 Smooth／Veyntic 自身資料夾）。"
 )
 
 $ErrorActionPreference = "Stop"

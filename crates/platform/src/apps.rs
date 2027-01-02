@@ -478,13 +478,14 @@ pub fn launch(id: &str, admin: bool) -> bool {
         return crate::util::open(id);
     }
     let direct = id.contains(":\\");
-    if admin && !direct {
-        // Only a real program can be started as administrator.
+    if !direct && (admin || !id.contains('!')) {
         let (target, args) = behind(id);
-        if !target.is_empty() {
-            return crate::util::run(&target, &args, true);
+        if !target.is_empty() && (admin || crate::util::is_shell_program(&target) || crate::util::is_shell_program(id)) {
+            return crate::util::run_in_dir(&target, &args, &crate::util::system_dir(), admin);
         }
-        return crate::util::run(&format!("shell:AppsFolder\\{id}"), "", true);
+        if admin {
+            return crate::util::run(&format!("shell:AppsFolder\\{id}"), "", true);
+        }
     }
     crate::util::run(&if direct { id.to_string() } else { format!("shell:AppsFolder\\{id}") }, "", admin)
 }
