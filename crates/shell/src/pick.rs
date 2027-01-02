@@ -85,6 +85,75 @@ unsafe extern "system" fn keys(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
+/// 依指定色彩格式輸出色彩字串（#11 HEX / RGB / HSL / OKLCH）。
+pub fn format_color(c: Color, fmt: veyntic_ext::config::ColorFormat) -> String {
+    use veyntic_ext::config::ColorFormat;
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    match fmt {
+        ColorFormat::Hex => format!("#{r:02X}{g:02X}{b:02X}"),
+        ColorFormat::Rgb => format!("rgb({r}, {g}, {b})"),
+        ColorFormat::Hsl => {
+            let rf = r as f64 / 255.0;
+            let gf = g as f64 / 255.0;
+            let bf = b as f64 / 255.0;
+            let max = rf.max(gf).max(bf);
+            let min = rf.min(gf).min(bf);
+            let l = (max + min) / 2.0;
+            let d = max - min;
+            let (h, s) = if d.abs() < 1e-6 {
+                (0.0, 0.0)
+            } else {
+                let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+                let h = if (max - rf).abs() < 1e-6 {
+                    ((gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }) * 60.0
+                } else if (max - gf).abs() < 1e-6 {
+                    ((bf - rf) / d + 2.0) * 60.0
+                } else {
+                    ((rf - gf) / d + 4.0) * 60.0
+                };
+                (h, s)
+            };
+            format!("hsl({:.0}, {:.0}%, {:.0}%)", h.round(), (s * 100.0).round(), (l * 100.0).round())
+        }
+        ColorFormat::Oklch => {
+            let to_lin = |v: u8| {
+                let x = v as f64 / 255.0;
+                if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+            };
+            let lr = to_lin(r);
+            let lg = to_lin(g);
+            let lb = to_lin(b);
+            let l = (0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb).cbrt();
+            let m = (0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb).cbrt();
+            let s = (0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb).cbrt();
+            let ol = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+            let oa = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+            let ob = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+            let c_val = (oa * oa + ob * ob).sqrt();
+            let mut h_deg = ob.atan2(oa).to_degrees();
+            if h_deg < 0.0 {
+                h_deg += 360.0;
+            }
+            format!("oklch({:.1}% {:.3} {:.0})", ol * 100.0, c_val, h_deg)
+        }
+    }
+}
+
+/// #11 像素尺模式：開啟全螢幕框選並計算寬高與對角線距離（px）。
+pub fn ruler<F>(on_done: F)
+where
+    F: FnOnce(Option<(i32, i32, f32)>) + Send + 'static,
+{
+    veyntic_ext::region_capture::capture_region_async(move |res| {
+        on_done(res.map(|r| {
+            let diag = ((r.w * r.w + r.h * r.h) as f32).sqrt();
+            (r.w, r.h, diag)
+        }));
+    });
+}
+
 /// Follow the pointer until a click, Esc or the right button.
 pub fn colour(link: &Link) {
     if STATE.compare_exchange(IDLE, LOOKING, SeqCst, SeqCst).is_err() {

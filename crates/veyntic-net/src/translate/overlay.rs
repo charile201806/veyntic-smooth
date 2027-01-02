@@ -56,8 +56,12 @@ struct OverlayShared {
     last_voice: Instant,
     edit_mode: bool,
     position: (i32, i32),
+    font_size: u16,
+    bg_opacity: u8,
+    show_original: bool,
     on_position_changed: Option<Arc<dyn Fn(i32, i32) + Send + Sync>>,
     hwnd_raw: isize,
+    last_render_key: Option<(String, String, String, bool, bool, u8, i32, i32, u16, u8, bool)>,
 }
 
 /// 雙語懸浮字幕視窗控制器（Drop 時自動關閉視窗並回收背景執行緒）
@@ -73,11 +77,13 @@ impl SubtitleOverlay {
         initial_pos: Option<(i32, i32)>,
         on_position_changed: Option<Arc<dyn Fn(i32, i32) + Send + Sync>>,
     ) -> Self {
-        let (wl, wt, wr, wb) = query_work_area();
-        let default_pos = compute_default_overlay_pos(wl, wt, wr, wb);
-        let pos = initial_pos
-            .map(|(x, y)| clamp_pos_to_workarea(x, y, wl, wt, wr, wb))
-            .unwrap_or(default_pos);
+        let pos = if let Some((x, y)) = initial_pos {
+            let (wl, wt, wr, wb) = query_work_area_for_point(x, y);
+            clamp_pos_to_workarea(x, y, wl, wt, wr, wb)
+        } else {
+            let (wl, wt, wr, wb) = query_work_area();
+            compute_default_overlay_pos(wl, wt, wr, wb)
+        };
         let now = Instant::now();
         let shared = Arc::new(Mutex::new(OverlayShared {
             source_text: String::new(),
@@ -89,8 +95,12 @@ impl SubtitleOverlay {
             last_voice: now,
             edit_mode: false,
             position: pos,
+            font_size: 22,
+            bg_opacity: 205,
+            show_original: true,
             on_position_changed,
             hwnd_raw: 0,
+            last_render_key: None,
         }));
         let running = Arc::new(AtomicBool::new(true));
 
@@ -151,6 +161,20 @@ impl SubtitleOverlay {
         post_msg(hwnd_raw, WM_APP_REFRESH, 0);
     }
 
+    /// 即時套用懸浮字幕字級、底色透明度與原文顯示開關
+    pub fn update_style(&self, font_size: u16, bg_opacity: u8, show_original: bool) {
+        let hwnd_raw = if let Ok(mut g) = self.shared.lock() {
+            g.font_size = font_size.clamp(16, 36);
+            g.bg_opacity = bg_opacity.clamp(80, 245);
+            g.show_original = show_original;
+            g.last_render_key = None;
+            g.hwnd_raw
+        } else {
+            return;
+        };
+        post_msg(hwnd_raw, WM_APP_REFRESH, 0);
+    }
+
     /// 切換「調整位置」模式（開啟時關閉滑鼠穿透，允許使用者自由拖曳字幕條）
     pub fn set_edit_mode(&self, enabled: bool) {
         let hwnd_raw = if let Ok(mut g) = self.shared.lock() {
@@ -165,19 +189,16 @@ impl SubtitleOverlay {
         post_msg(hwnd_raw, WM_APP_SET_EDIT, usize::from(enabled));
     }
 
-    /// 重置懸浮字幕條位置至主螢幕底部中央
+    /// 重置懸浮字幕條位置至主螢幕底部中央（不寫死座標回呼，保留自動置中設定）
     pub fn reset_position(&self) {
         let pos = default_overlay_position();
-        let (hwnd_raw, cb) = if let Ok(mut g) = self.shared.lock() {
+        let hwnd_raw = if let Ok(mut g) = self.shared.lock() {
             g.position = pos;
-            (g.hwnd_raw, g.on_position_changed.clone())
+            g.last_render_key = None;
+            g.hwnd_raw
         } else {
             return;
         };
-        // 先釋放 shared 鎖再呼叫外部回呼，避免與外層控制器狀態鎖形成死鎖
-        if let Some(cb) = cb {
-            cb(pos.0, pos.1);
-        }
         post_msg(hwnd_raw, WM_APP_RESET_POS, 0);
     }
 
@@ -204,6 +225,42 @@ impl SubtitleOverlay {
 impl Drop for SubtitleOverlay {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn query_work_area_for_point(x: i32, y: i32) -> (i32, i32, i32, i32) {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool()
+            && info.rcWork.right > info.rcWork.left
+            && info.rcWork.bottom > info.rcWork.top
+        {
+            return (
+                info.rcWork.left,
+                info.rcWork.top,
+                info.rcWork.right,
+                info.rcWork.bottom,
+            );
+        }
+    }
+    query_work_area()
+}
+
+fn query_window_dpi(hwnd: HWND) -> u32 {
+    unsafe {
+        let d = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        if d >= 96 {
+            d
+        } else {
+            96
+        }
     }
 }
 
@@ -489,7 +546,38 @@ unsafe extern "system" fn overlay_wnd_proc(
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
-        WM_DESTROY => LRESULT(0),
+        windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+            if lparam.0 != 0 {
+                let suggested = *(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if user_ptr != 0 {
+                let shared = &*(user_ptr as *const Mutex<OverlayShared>);
+                if let Ok(mut g) = shared.lock() {
+                    g.last_render_key = None;
+                }
+                render_overlay_surface_ref(hwnd, shared);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if user_ptr != 0 {
+                let shared = &*(user_ptr as *const Mutex<OverlayShared>);
+                if let Ok(mut g) = shared.lock() {
+                    g.hwnd_raw = 0;
+                }
+            }
+            windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -499,8 +587,15 @@ unsafe fn render_overlay_surface(hwnd: HWND, shared: &Arc<Mutex<OverlayShared>>)
 }
 
 unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) {
-    let (source, translated, status_text, is_error, edit_mode, alpha_f) = {
-        let Ok(g) = shared.lock() else {
+    let dpi = query_window_dpi(hwnd);
+    let scale = dpi as f32 / 96.0;
+    let ov_w = ((OVERLAY_WIDTH as f32) * scale).round() as i32;
+    let ov_h = ((OVERLAY_HEIGHT as f32) * scale).round() as i32;
+    let radius = ((18.0f32) * scale).round() as i32;
+    let pad_x = ((24.0f32) * scale).round() as i32;
+
+    let (source, translated, status_text, is_error, edit_mode, alpha_f, font_size, bg_opacity, show_original) = {
+        let Ok(mut g) = shared.lock() else {
             return;
         };
         let opened_elapsed = g.opened_at.elapsed().as_secs_f32();
@@ -514,6 +609,25 @@ unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) 
             opened_elapsed,
             voice_elapsed,
         );
+        let alpha_u8 = (alpha * 255.0).round() as u8;
+        let key = (
+            g.source_text.clone(),
+            g.translated_text.clone(),
+            g.status_text.clone(),
+            g.is_error,
+            g.edit_mode,
+            alpha_u8,
+            ov_w,
+            ov_h,
+            g.font_size,
+            g.bg_opacity,
+            g.show_original,
+        );
+        // 內容、透明度與縮放尺寸皆未變動時直接略過重繪，消除靜止狀態 20 FPS DIB 重建耗電
+        if g.last_render_key.as_ref() == Some(&key) {
+            return;
+        }
+        g.last_render_key = Some(key);
         (
             g.source_text.clone(),
             g.translated_text.clone(),
@@ -521,6 +635,9 @@ unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) 
             g.is_error,
             g.edit_mode,
             alpha,
+            g.font_size,
+            g.bg_opacity,
+            g.show_original,
         )
     };
 
@@ -532,8 +649,8 @@ unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: OVERLAY_WIDTH,
-            biHeight: -OVERLAY_HEIGHT, // top-down DIB
+            biWidth: ov_w,
+            biHeight: -ov_h, // top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -558,12 +675,12 @@ unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) 
     let old_bmp = SelectObject(mem_dc, dib.into());
     let pixels = std::slice::from_raw_parts_mut(
         bits_ptr as *mut u32,
-        (OVERLAY_WIDTH * OVERLAY_HEIGHT) as usize,
+        (ov_w * ov_h) as usize,
     );
     pixels.fill(0);
 
     if alpha_f > 0.01 {
-        draw_rounded_glass_box(pixels, OVERLAY_WIDTH, OVERLAY_HEIGHT, 18, edit_mode, is_error);
+        draw_rounded_glass_box(pixels, ov_w, ov_h, radius, edit_mode, is_error, bg_opacity);
 
         let (src_line, trans_line, trans_color) = if is_error {
             (
@@ -589,40 +706,59 @@ unsafe fn render_overlay_surface_ref(hwnd: HWND, shared: &Mutex<OverlayShared>) 
         };
 
         let _ = SetBkMode(mem_dc, TRANSPARENT);
-        draw_text_line(
-            mem_dc,
-            src_line,
-            18,
-            FW_MEDIUM.0 as i32,
-            0x00CBD5E1, // BGR 淡灰藍原文
-            RECT {
-                left: 24,
-                top: 12,
-                right: OVERLAY_WIDTH - 24,
-                bottom: 42,
-            },
-        );
-        draw_text_line(
-            mem_dc,
-            trans_line,
-            23,
-            FW_SEMIBOLD.0 as i32,
-            trans_color,
-            RECT {
-                left: 24,
-                top: 44,
-                right: OVERLAY_WIDTH - 24,
-                bottom: OVERLAY_HEIGHT - 12,
-            },
-        );
+        let trans_h = (font_size.clamp(16, 36) as f32 * scale).round() as i32;
+        let src_h = ((font_size.clamp(16, 36) as f32 * 0.78).max(13.0) * scale).round() as i32;
+        let render_src = show_original || is_error || edit_mode;
+        if render_src {
+            draw_text_line(
+                mem_dc,
+                src_line,
+                src_h,
+                FW_MEDIUM.0 as i32,
+                0x00CBD5E1, // BGR 淡灰藍原文
+                RECT {
+                    left: pad_x,
+                    top: (12.0 * scale).round() as i32,
+                    right: ov_w - pad_x,
+                    bottom: (42.0 * scale).round() as i32,
+                },
+            );
+            draw_text_line(
+                mem_dc,
+                trans_line,
+                trans_h,
+                FW_SEMIBOLD.0 as i32,
+                trans_color,
+                RECT {
+                    left: pad_x,
+                    top: (44.0 * scale).round() as i32,
+                    right: ov_w - pad_x,
+                    bottom: ov_h - (12.0 * scale).round() as i32,
+                },
+            );
+        } else {
+            draw_text_line(
+                mem_dc,
+                trans_line,
+                trans_h,
+                FW_SEMIBOLD.0 as i32,
+                trans_color,
+                RECT {
+                    left: pad_x,
+                    top: (14.0 * scale).round() as i32,
+                    right: ov_w - pad_x,
+                    bottom: ov_h - (14.0 * scale).round() as i32,
+                },
+            );
+        }
 
         // 修正 GDI DrawTextW 繪製出的文字像素 alpha（GDI 寫出 alpha=0，需補回非零透明度）
         fix_text_alpha(pixels);
     }
 
     let size = SIZE {
-        cx: OVERLAY_WIDTH,
-        cy: OVERLAY_HEIGHT,
+        cx: ov_w,
+        cy: ov_h,
     };
     let src_pt = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION {
@@ -656,9 +792,10 @@ fn draw_rounded_glass_box(
     radius: i32,
     edit_mode: bool,
     is_error: bool,
+    bg_opacity: u8,
 ) {
     let r = radius as f32;
-    let bg_a = 220u32;
+    let bg_a = bg_opacity.clamp(80, 245) as u32;
     let bg_r = (14 * bg_a) / 255;
     let bg_g = (18 * bg_a) / 255;
     let bg_b = (28 * bg_a) / 255;
@@ -775,7 +912,7 @@ mod tests {
         assert_eq!(cy, 0);
 
         let mut pixels = vec![0u32; (OVERLAY_WIDTH * OVERLAY_HEIGHT) as usize];
-        draw_rounded_glass_box(&mut pixels, OVERLAY_WIDTH, OVERLAY_HEIGHT, 18, false, false);
+        draw_rounded_glass_box(&mut pixels, OVERLAY_WIDTH, OVERLAY_HEIGHT, 18, false, false, 205);
         let center = pixels[((OVERLAY_HEIGHT / 2) * OVERLAY_WIDTH + OVERLAY_WIDTH / 2) as usize];
         assert!(((center >> 24) & 0xFF) > 0);
     }

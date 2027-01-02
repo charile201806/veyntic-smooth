@@ -569,9 +569,17 @@ if %WAIT_COUNT% GEQ 40 goto do_copy\r\n\
 ping -n 2 127.0.0.1 >nul\r\n\
 goto wait_exit\r\n\
 :wait_settled\r\n\
-ping -n 2 127.0.0.1 >nul\r\n\
+ping -n 5 127.0.0.1 >nul\r\n\
+set /a COPY_TRIES=0\r\n\
 :do_copy\r\n\
 xcopy \"%SRC_DIR%\\*\" \"%DST_DIR%\\\" /E /Y /I /Q >nul 2>&1\r\n\
+if errorlevel 1 (\r\n\
+    set /a COPY_TRIES+=1\r\n\
+    if %COPY_TRIES% LSS 5 (\r\n\
+        ping -n 2 127.0.0.1 >nul\r\n\
+        goto do_copy\r\n\
+    )\r\n\
+)\r\n\
 if not exist \"%SRC_DIR%\\%APP_EXE%\" if exist \"%SRC_DIR%\\Veyntic.exe\" copy /Y \"%SRC_DIR%\\Veyntic.exe\" \"%DST_DIR%\\%APP_EXE%\" >nul 2>&1\r\n\
 if not exist \"%SRC_DIR%\\smooth.exe\" if exist \"%DST_DIR%\\smooth.exe\" if exist \"%SRC_DIR%\\Veyntic.exe\" copy /Y \"%SRC_DIR%\\Veyntic.exe\" \"%DST_DIR%\\smooth.exe\" >nul 2>&1\r\n\
 if exist \"%DST_DIR%\\%APP_EXE%\" start \"\" \"%DST_DIR%\\%APP_EXE%\"\r\n\
@@ -585,7 +593,7 @@ exit /b 0\r\n",
     fs::write(&bat_path, script.as_bytes()).map_err(|e| format!("寫入接力更新腳本失敗：{e}"))?;
 
     Command::new("cmd.exe")
-        .args(["/c", &bat_path.to_string_lossy()])
+        .raw_arg(format!("/c \"{}\"", bat_path.display()))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("啟動接力更新腳本失敗：{e}"))?;

@@ -48,6 +48,26 @@ pub fn draw(ui: &mut Ui) {
     }
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
+    // #8 智慧偵測短時間連續複製多段文字，一鍵合併成清單
+    if st.ext.recent_multi_copy_count >= 2 {
+        let mbar = a.cut_top(30.0);
+        ui.p.fill(mbar, 8.0, c.accent.alpha(0.16));
+        let mut mi = mbar.inset(8.0, 3.0);
+        ui.button(mi.cut_right(86.0), None, "合併為清單", Kind::Primary, Act::Ext(ExtAct::MergeRecentClips));
+        ui.text(&format!("偵測到連續複製 {} 段文字", st.ext.recent_multi_copy_count), mi, 12.0, 600, c.text);
+        a.cut_top(8.0);
+    }
+    // #24 剪貼簿順序貼上佇列（FIFO）操作列
+    if !st.ext.paste_queue.is_empty() {
+        let qbar = a.cut_top(30.0);
+        ui.p.fill(qbar, 8.0, c.well);
+        let mut qi = qbar.inset(8.0, 3.0);
+        ui.button(qi.cut_right(52.0), None, "清空", Kind::Normal, Act::Ext(ExtAct::PasteQueueClear));
+        qi.cut_right(6.0);
+        ui.button(qi.cut_right(86.0), None, "貼上下一筆", Kind::Primary, Act::Ext(ExtAct::PasteQueueNext));
+        ui.text(&format!("順序貼上佇列：剩餘 {} 筆（FIFO）", st.ext.paste_queue.len()), qi, 12.0, 600, c.text);
+        a.cut_top(8.0);
+    }
 
     let mut foot = a.cut_bottom(20.0);
     a.cut_bottom(12.0);
@@ -288,6 +308,39 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     row.cut_right(6.0);
     ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id));
     a.cut_bottom(10.0);
+    // #23/#24 文字項目即時轉換管線與加入順序貼上佇列
+    if matches!(i.kind, StashKind::Text(_)) {
+        use smooth_core::text_ops::TextTransform;
+        let ops_row1 = a.cut_bottom(26.0);
+        let c1 = ops_row1.columns(4, 4.0);
+        ui.button(c1[0], None, "JSON", Kind::Normal, Act::Ext(ExtAct::StashTransform(i.id, TextTransform::PrettyJson)));
+        ui.button(c1[1], None, "B64解", Kind::Normal, Act::Ext(ExtAct::StashTransform(i.id, TextTransform::Base64Decode)));
+        ui.button(c1[2], None, "URL解", Kind::Normal, Act::Ext(ExtAct::StashTransform(i.id, TextTransform::UrlDecode)));
+        ui.button(c1[3], None, "淨網址", Kind::Normal, Act::Ext(ExtAct::StashTransform(i.id, TextTransform::CleanTrackingUrl)));
+        a.cut_bottom(4.0);
+        // #1 AI 摘要／翻譯與 #38 離線 QR Code 浮窗
+        let ai_row = a.cut_bottom(26.0);
+        let ac = ai_row.columns(3, 4.0);
+        if st.ext.clipboard_ai_assist_enabled {
+            ui.button(ac[0], None, "AI 摘要", Kind::Normal, Act::Ext(ExtAct::StashAiAssist(i.id, false)));
+            ui.button(ac[1], None, "AI 翻譯", Kind::Normal, Act::Ext(ExtAct::StashAiAssist(i.id, true)));
+        } else {
+            ui.text("AI 已關閉", ac[0], 10.5, 400, c.faint);
+        }
+        let qr_txt = match &i.kind {
+            StashKind::Text(t) => t.clone(),
+            _ => String::new(),
+        };
+        ui.button(ac[2], None, "QR 浮窗", Kind::Normal, Act::Ext(ExtAct::PinQrFromText(qr_txt)));
+        a.cut_bottom(4.0);
+        a.cut_bottom(4.0);
+        let ops_row2 = a.cut_bottom(26.0);
+        let c2 = ops_row2.columns(3, 4.0);
+        ui.button(c2[0], None, "去斷行", Kind::Normal, Act::Ext(ExtAct::StashTransform(i.id, TextTransform::StripLineBreaks)));
+        ui.button(c2[1], None, "簡→繁", Kind::Normal, Act::Ext(ExtAct::StashTransform(i.id, TextTransform::SimpToTrad)));
+        ui.button(c2[2], None, "+佇列", Kind::Normal, Act::Ext(ExtAct::PasteQueueAdd(i.id)));
+        a.cut_bottom(8.0);
+    }
 
     let mut facts = vec![ago(st, i.at), about(i)];
     if let Some(p) = i.picture.filter(|p| p.bytes > 0) {

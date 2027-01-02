@@ -5,7 +5,12 @@ pub use veyntic_net as net;
 pub use veyntic_sys as sys;
 
 pub use veyntic_net::{lyrics, transfer, translate};
-pub use veyntic_sys::{ai_quota, config, power, toast_suppress, updater, window_rules};
+pub use veyntic_sys::{
+    ai_assist, ai_quota, ambient_sound, awake, backup, batch_rename, config, context_menu,
+    diagnostics, inbox, mini_widgets, ocr, power, presenter_tools, profiles, region_capture,
+    screen_pin, secret_guard, sticky_notes, toast_suppress, updater, window_layout, window_rules,
+    worklog,
+};
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -15,6 +20,15 @@ pub const EXT_VERSION: &str = env!("CARGO_PKG_VERSION");
 static POWER_SINGLETON: OnceLock<Arc<Mutex<power::SmartPowerController>>> = OnceLock::new();
 /// 全域原生通知橫幅抑制器（供 `panic` hook 與程式關閉時安全釋放 WinEventHook）。
 static TOAST_SUPPRESS_SINGLETON: OnceLock<Arc<Mutex<toast_suppress::ToastSuppressor>>> = OnceLock::new();
+/// 全域防休眠 Awake 控制器（確保退出／崩潰自動恢復系統休眠）。
+static AWAKE_SINGLETON: OnceLock<Arc<Mutex<awake::AwakeController>>> = OnceLock::new();
+/// 全域純 Rust 白噪音環境音播放器（確保退出／崩潰釋放 WASAPI 音訊裝置）。
+static AMBIENT_SINGLETON: OnceLock<Arc<ambient_sound::AmbientPlayer>> = OnceLock::new();
+
+/// 取得（或初始化）全域白噪音播放器。
+pub fn shared_ambient() -> Arc<ambient_sound::AmbientPlayer> {
+    Arc::clone(AMBIENT_SINGLETON.get_or_init(|| Arc::new(ambient_sound::AmbientPlayer::new())))
+}
 
 /// 取得（或初始化）全域 SmartPower 控制器（首次初始化會自動復原殘留的 `smartpower-undo.json`）。
 pub fn shared_power() -> Arc<Mutex<power::SmartPowerController>> {
@@ -26,8 +40,26 @@ pub fn shared_toast_suppressor() -> Arc<Mutex<toast_suppress::ToastSuppressor>> 
     Arc::clone(TOAST_SUPPRESS_SINGLETON.get_or_init(|| Arc::new(Mutex::new(toast_suppress::ToastSuppressor::new()))))
 }
 
-/// 程式正常結束、更新重啟或異常崩潰時的安全還原入口：確保 SmartPower 與原生通知 Hook 全數復原。
+/// 取得（或初始化）全域防休眠 Awake 控制器。
+pub fn shared_awake() -> Arc<Mutex<awake::AwakeController>> {
+    Arc::clone(AWAKE_SINGLETON.get_or_init(|| Arc::new(Mutex::new(awake::AwakeController::new()))))
+}
+
+/// 程式正常結束、更新重啟或異常崩潰時的安全還原入口：確保 SmartPower、Awake、視窗微調、浮窗與原生通知 Hook 全數復原。
 pub fn emergency_restore() {
+    if let Some(a) = AWAKE_SINGLETON.get() {
+        if let Ok(mut guard) = a.lock() {
+            guard.disable();
+        }
+    }
+    window_layout::restore_all_window_tweaks();
+    screen_pin::close_all_pins();
+    sticky_notes::close_all_notes();
+    mini_widgets::close_all_mini_widgets();
+    presenter_tools::close_all_presenter_tools();
+    if let Some(amb) = AMBIENT_SINGLETON.get() {
+        amb.stop();
+    }
     if let Some(sup) = TOAST_SUPPRESS_SINGLETON.get() {
         if let Ok(mut guard) = sup.lock() {
             guard.stop();
@@ -45,6 +77,7 @@ pub struct ExtRuntime {
     pub settings: config::ExtSettings,
     pub power: Arc<Mutex<power::SmartPowerController>>,
     pub toast_suppressor: Arc<Mutex<toast_suppress::ToastSuppressor>>,
+    pub awake: Arc<Mutex<awake::AwakeController>>,
     pub transfer: Arc<Mutex<transfer::TransferManager>>,
     pub translate: translate::LiveTranslateController,
     pub lyrics: lyrics::LyricsController,
@@ -57,10 +90,14 @@ impl ExtRuntime {
         let settings = config::load_settings();
         let power = shared_power();
         let toast_suppressor = shared_toast_suppressor();
+        let awake = shared_awake();
         if settings.suppress_windows_toast_banners {
             if let Ok(mut s) = toast_suppressor.lock() {
                 s.set_enabled(true);
             }
+        } else {
+            // 若前次異常結束留下被移至螢幕外的孤兒通知視窗，啟動時自動復原
+            toast_suppress::recover_orphaned_cloaked_toasts();
         }
         let mut tcfg = transfer::TransferConfig::default();
         if !settings.transfer_device_name.trim().is_empty() {
@@ -69,6 +106,8 @@ impl ExtRuntime {
         if let Some(dir) = &settings.transfer_save_dir {
             tcfg.receive_dir = dir.clone();
         }
+        tcfg.convert_heic_to_jpg = settings.transfer_convert_heic_to_jpg;
+        tcfg.auto_classify_by_ext = settings.transfer_auto_classify_ext;
         let mut lyrics = lyrics::LyricsController::new();
         if settings.music_lyrics_enabled {
             lyrics.start();
@@ -77,6 +116,7 @@ impl ExtRuntime {
             settings,
             power,
             toast_suppressor,
+            awake,
             transfer: Arc::new(Mutex::new(transfer::TransferManager::new(tcfg))),
             translate: translate::LiveTranslateController::new(),
             lyrics,
@@ -100,13 +140,13 @@ impl ExtRuntime {
         power_active || transfer_active || self.translate.is_active() || (self.settings.music_lyrics_enabled && self.lyrics.is_running())
     }
 
-    /// 關閉所有擴充背景服務並強制執行 SmartPower 全還原。
+    /// 關閉所有擴充背景服務並強制執行 SmartPower 全還原（優先執行 emergency_restore 避免網路停止延遲）。
     pub fn shutdown(&mut self) {
+        emergency_restore();
         self.lyrics.stop();
         self.translate.stop();
         if let Ok(mut t) = self.transfer.lock() {
             t.stop();
         }
-        emergency_restore();
     }
 }

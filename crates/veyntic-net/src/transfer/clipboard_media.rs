@@ -12,7 +12,46 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
+
+/// #19 從系統剪貼簿讀取檔案路徑清單（`CF_HDROP`，供「貼上剪貼簿」直傳已複製的檔案）。
+pub fn read_clipboard_file_paths() -> Option<Vec<std::path::PathBuf>> {
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+            return None;
+        }
+        OpenClipboard(None).ok()?;
+        let res = (|| {
+            let handle = GetClipboardData(CF_HDROP).ok()?;
+            let hdrop = HDROP(handle.0);
+            let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
+            if count == 0 {
+                return None;
+            }
+            let mut paths = Vec::with_capacity(count.min(256) as usize);
+            for i in 0..count.min(256) {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if copied > 0 {
+                    let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                    let p = std::path::PathBuf::from(s);
+                    if p.exists() {
+                        paths.push(p);
+                    }
+                }
+            }
+            if paths.is_empty() { None } else { Some(paths) }
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
 
 /// 從系統剪貼簿讀取純文字（`CF_UNICODETEXT`）
 pub fn read_clipboard_text() -> Result<String, String> {
@@ -48,25 +87,43 @@ unsafe fn read_clipboard_text_locked() -> Result<String, String> {
     }
 }
 
-/// 從系統剪貼簿讀取圖片（優先 `CF_DIBV5`，次選 `CF_DIB`）並編碼為標準 PNG 位元組
+/// 從系統剪貼簿讀取圖片（優先原生 `"PNG"` 格式，次選 `CF_DIB`，最後 `CF_DIBV5`）並輸出標準壓縮 PNG 位元組
 pub fn read_clipboard_image_png() -> Result<Vec<u8>, String> {
-    let dib_bytes = unsafe {
-        let format = if IsClipboardFormatAvailable(CF_DIBV5).is_ok() {
-            CF_DIBV5
+    enum ClipPayload {
+        RawPng(Vec<u8>),
+        Dib(Vec<u8>),
+    }
+    let payload = unsafe {
+        let png_fmt = windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::w!("PNG"));
+        let has_png = png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok();
+        let format = if has_png {
+            png_fmt
         } else if IsClipboardFormatAvailable(CF_DIB).is_ok() {
             CF_DIB
+        } else if IsClipboardFormatAvailable(CF_DIBV5).is_ok() {
+            CF_DIBV5
         } else {
             return Err("剪貼簿中目前沒有圖片（請先截圖或複製圖片）。".to_string());
         };
         OpenClipboard(None).map_err(|_| "無法開啟系統剪貼簿，請稍後再試。".to_string())?;
         let res = read_clipboard_dib_bytes_locked(format);
-        // 複製完原始 DIB 位元組後立即關閉剪貼簿，避免轉換與 PNG 編碼期間長時間鎖死系統剪貼簿
+        // 複製完原始位元組後立即關閉剪貼簿，避免轉換與 PNG 編碼期間長時間鎖死系統剪貼簿
         let _ = CloseClipboard();
-        res?
+        let bytes = res?;
+        if has_png && bytes.len() <= 64 * 1024 * 1024 && bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+            ClipPayload::RawPng(bytes)
+        } else {
+            ClipPayload::Dib(bytes)
+        }
     };
 
-    let (width, height, rgba) = dib_to_rgba(&dib_bytes)?;
-    Ok(encode_rgba_to_png(width, height, &rgba))
+    match payload {
+        ClipPayload::RawPng(png) => Ok(png),
+        ClipPayload::Dib(dib_bytes) => {
+            let (width, height, rgba) = dib_to_rgba(&dib_bytes)?;
+            Ok(encode_rgba_to_png(width, height, &rgba))
+        }
+    }
 }
 
 unsafe fn read_clipboard_dib_bytes_locked(format: u32) -> Result<Vec<u8>, String> {
@@ -164,6 +221,18 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 
     if pixel_offset >= dib.len() {
         return Err("剪貼簿圖片像素偏移無效。".to_string());
+    }
+    // 修正 Windows 自動合成 CF_DIBV5 + BI_BITFIELDS 時額外附帶的重複 12-byte 色彩遮罩偏移（避免 PrintScreen 錯位 3px）
+    if compression == 3 && header_size >= 124 && bit_count == 32 && clr_used == 0 {
+        let expected_32 = w.checked_mul(4).and_then(|s| s.checked_mul(h));
+        if let Some(req) = expected_32 {
+            if dib.len() >= pixel_offset.saturating_add(12).saturating_add(req)
+                && header_size + 12 <= dib.len()
+                && dib[header_size..header_size + 12] == dib[40..52]
+            {
+                pixel_offset += 12;
+            }
+        }
     }
     let src = &dib[pixel_offset..];
 
@@ -343,25 +412,36 @@ fn zlib_store_compress(data: &[u8]) -> Vec<u8> {
 }
 
 fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for i in 0..256 {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
             }
+            t[i] = c;
         }
+        t
+    });
+    for &b in bytes {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc
 }
 
 fn adler32(bytes: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    const NMAX: usize = 5552;
     let mut s1 = 1u32;
     let mut s2 = 0u32;
-    for &b in bytes {
-        s1 = (s1 + b as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
+    for chunk in bytes.chunks(NMAX) {
+        for &b in chunk {
+            s1 += b as u32;
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
     }
     (s2 << 16) | s1
 }

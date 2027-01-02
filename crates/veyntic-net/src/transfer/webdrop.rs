@@ -74,6 +74,8 @@ struct WebDropState {
     device_name: String,
     receive_dir: PathBuf,
     convert_heic_to_jpg: bool,
+    auto_classify_by_ext: bool,
+    remote_enabled: bool,
     items: Vec<WebShareItem>,
     received: Vec<WebDropReceivedEvent>,
     unseen_received: Vec<WebDropReceivedEvent>,
@@ -136,6 +138,8 @@ impl WebDropServer {
             },
             receive_dir,
             convert_heic_to_jpg: true,
+            auto_classify_by_ext: false,
+            remote_enabled: false,
             items: initial_items,
             received: Vec::new(),
             unseen_received: Vec::new(),
@@ -147,18 +151,36 @@ impl WebDropServer {
         let s_clone = Arc::clone(&state);
 
         let handle = thread::spawn(move || {
+            const MAX_WEBDROP_CONNS: usize = 16;
+            let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             while r_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer_addr)) => {
+                        if active_conns.load(Ordering::Relaxed) >= MAX_WEBDROP_CONNS {
+                            drop(stream);
+                            continue;
+                        }
+                        active_conns.fetch_add(1, Ordering::Relaxed);
+                        let active_guard = Arc::clone(&active_conns);
                         let s_req = Arc::clone(&s_clone);
-                        let _ = thread::Builder::new()
+                        let spawned = thread::Builder::new()
                             .name("webdrop-conn".to_string())
                             .spawn(move || {
+                                struct ConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+                                impl Drop for ConnGuard {
+                                    fn drop(&mut self) {
+                                        self.0.fetch_sub(1, Ordering::Relaxed);
+                                    }
+                                }
+                                let _guard = ConnGuard(active_guard);
                                 let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                                 let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                                 let _ = handle_client(stream, peer_addr, &s_req);
                             });
+                        if spawned.is_err() {
+                            active_conns.fetch_sub(1, Ordering::Relaxed);
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(35));
@@ -227,6 +249,27 @@ impl WebDropServer {
     pub fn set_convert_heic_to_jpg(&self, enabled: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.convert_heic_to_jpg = enabled;
+        }
+    }
+
+    /// #31 設定收檔時是否依副檔名自動分類子資料夾
+    pub fn set_auto_classify_by_ext(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.auto_classify_by_ext = enabled;
+        }
+    }
+
+    /// #18 設定是否啟用手機瀏覽器遠端遙控面板（Web Remote）
+    pub fn set_remote_enabled(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.remote_enabled = enabled;
+        }
+    }
+
+    /// #20 設定顯示於網址與 QR Code 的偏好區網 IPv4
+    pub fn set_lan_ip(&mut self, ip: String) {
+        if !ip.trim().is_empty() {
+            self.lan_ip = ip.trim().to_string();
         }
     }
 
@@ -462,8 +505,45 @@ pub fn sanitize_relative_path(base_dir: &Path, relative: &str) -> Option<PathBuf
     Some(base_dir.join(clean))
 }
 
-/// 建立不覆蓋既有檔案的安全收檔路徑（防 Zip-Slip + 同名自動編號）
-pub fn build_unique_incoming_path(base_dir: &Path, raw_name: &str) -> PathBuf {
+fn sanitize_windows_reserved_name(name: &str) -> String {
+    let stem = match name.split_once('.') {
+        Some((s, _)) => s,
+        None => name,
+    };
+    let upper = stem.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+fn sanitize_incoming_filename(raw_name: &str) -> String {
     let fallback_name = "upload.bin";
     let file_only = Path::new(raw_name)
         .file_name()
@@ -479,13 +559,18 @@ pub fn build_unique_incoming_path(base_dir: &Path, raw_name: &str) -> PathBuf {
         }
     }
     let safe_name = safe_name.trim().trim_matches('.');
-    let final_name = if safe_name.is_empty() {
-        fallback_name
+    if safe_name.is_empty() {
+        fallback_name.to_string()
     } else {
-        safe_name
-    };
+        sanitize_windows_reserved_name(safe_name)
+    }
+}
 
-    let candidate = sanitize_relative_path(base_dir, final_name)
+/// 建立不覆蓋既有檔案的安全收檔路徑（防 Zip-Slip + Windows 保留字消毒 + 同名自動編號）
+pub fn build_unique_incoming_path(base_dir: &Path, raw_name: &str) -> PathBuf {
+    let fallback_name = "upload.bin";
+    let final_name = sanitize_incoming_filename(raw_name);
+    let candidate = sanitize_relative_path(base_dir, &final_name)
         .unwrap_or_else(|| base_dir.join(fallback_name));
     if !candidate.exists() {
         return candidate;
@@ -510,23 +595,137 @@ pub fn build_unique_incoming_path(base_dir: &Path, raw_name: &str) -> PathBuf {
     base_dir.join(format!("{}_{}{}", stem, unix_millis(), ext))
 }
 
-/// 偵測本機首選實體私有區網 IPv4
-pub fn detect_local_lan_ip() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    // 僅透過路由表解析出口介面，不會實際傳送封包
-    sock.connect("192.0.2.1:80").ok().or_else(|| sock.connect("8.8.8.8:80").ok())?;
-    let ip = sock.local_addr().ok()?.ip();
-    if is_rfc1918_or_loopback(ip) && !ip.is_loopback() {
-        Some(ip.to_string())
-    } else if let IpAddr::V4(v4) = ip {
-        if v4 != Ipv4Addr::UNSPECIFIED {
-            Some(v4.to_string())
-        } else {
-            None
-        }
-    } else {
-        None
+/// 以原子性 `create_new(true)` 建立唯一收檔，徹底消除並行同名上傳覆寫 TOCTOU 競態。
+pub fn create_unique_incoming_file(
+    base_dir: &Path,
+    raw_name: &str,
+) -> std::io::Result<(PathBuf, File)> {
+    let _ = fs::create_dir_all(base_dir);
+    let fallback_name = "upload.bin";
+    let final_name = sanitize_incoming_filename(raw_name);
+    let base = sanitize_relative_path(base_dir, &final_name)
+        .unwrap_or_else(|| base_dir.join(fallback_name));
+
+    let try_open = |p: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+    };
+
+    match try_open(&base) {
+        Ok(f) => return Ok((base, f)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
+
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("upload");
+    let ext = base
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{}", e))
+        .unwrap_or_default();
+
+    for idx in 1..10_000u32 {
+        let numbered = base_dir.join(format!("{} ({}){}", stem, idx, ext));
+        match try_open(&numbered) {
+            Ok(f) => return Ok((numbered, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let fallback = base_dir.join(format!("{}_{}{}", stem, unix_millis(), ext));
+    let f = try_open(&fallback)?;
+    Ok((fallback, f))
+}
+
+/// 列舉本機所有啟用中的私有區網（RFC1918）IPv4 位址（透過 `GetIpAddrTable` 零額外 WinSock 相依）。
+pub fn list_local_rfc1918_ipv4s() -> Vec<Ipv4Addr> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRROW_XP, MIB_IPADDRTABLE};
+
+    let mut result = Vec::<Ipv4Addr>::new();
+    let mut size: u32 = 4096;
+    let mut buf = vec![0u8; size as usize];
+
+    let rc = unsafe {
+        GetIpAddrTable(
+            Some(buf.as_mut_ptr() as *mut MIB_IPADDRTABLE),
+            &mut size,
+            false,
+        )
+    };
+    if rc == 122 {
+        // ERROR_INSUFFICIENT_BUFFER
+        buf.resize(size as usize, 0);
+        let rc2 = unsafe {
+            GetIpAddrTable(
+                Some(buf.as_mut_ptr() as *mut MIB_IPADDRTABLE),
+                &mut size,
+                false,
+            )
+        };
+        if rc2 != 0 {
+            return result;
+        }
+    } else if rc != 0 {
+        return result;
+    }
+
+    if buf.len() < std::mem::size_of::<u32>() {
+        return result;
+    }
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let rows_ptr = unsafe {
+        let table = &*(buf.as_ptr() as *const MIB_IPADDRTABLE);
+        table.table.as_ptr()
+    };
+    let max_rows = (buf.len().saturating_sub(std::mem::size_of::<u32>()))
+        / std::mem::size_of::<MIB_IPADDRROW_XP>();
+    let n = count.min(max_rows);
+
+    for i in 0..n {
+        let row = unsafe { *rows_ptr.add(i) };
+        let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+        if !ip.is_loopback() && is_rfc1918_or_loopback(IpAddr::V4(ip)) && !result.contains(&ip) {
+            result.push(ip);
+        }
+    }
+    // 優先將常見家庭/辦公區網（192.168.x.x -> 10.x.x.x -> 172.16-31.x.x）排在前面
+    result.sort_by_key(|ip| {
+        let o = ip.octets();
+        if o[0] == 192 && o[1] == 168 {
+            0u8
+        } else if o[0] == 10 {
+            1u8
+        } else {
+            2u8
+        }
+    });
+    result
+}
+
+/// 偵測本機首選實體私有區網 IPv4（僅回傳符合 RFC1918 的位址，避免與自家 403 防火牆衝突）
+pub fn detect_local_lan_ip() -> Option<String> {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        // 僅透過路由表解析出口介面，不會實際傳送封包
+        if sock
+            .connect("192.0.2.1:80")
+            .ok()
+            .or_else(|| sock.connect("8.8.8.8:80").ok())
+            .is_some()
+        {
+            if let Ok(local) = sock.local_addr() {
+                let ip = local.ip();
+                if is_rfc1918_or_loopback(ip) && !ip.is_loopback() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    list_local_rfc1918_ipv4s().into_iter().next().map(|ip| ip.to_string())
 }
 
 fn default_receive_dir() -> PathBuf {
@@ -757,6 +956,26 @@ fn handle_client(
         return write_simple(&mut stream, "404 Not Found", "Not Found");
     }
 
+    // #32 PWA Manifest 與向量圖示（免配對碼、不計入 429 速率限制）
+    if req.method == "GET" && req.path == "/manifest.json" {
+        let body = r##"{"name":"Veyntic 極速快傳","short_name":"VeynticDrop","start_url":"/","display":"standalone","background_color":"#0a0d14","theme_color":"#38bdf8","icons":[{"src":"/icon.svg","sizes":"any","type":"image/svg+xml"}]}"##;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/manifest+json; charset=utf-8\r\nCache-Control: public, max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        return stream.write_all(resp.as_bytes());
+    }
+    if req.method == "GET" && req.path == "/icon.svg" {
+        let body = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#6366f1"/></linearGradient></defs><rect width="128" height="128" rx="28" fill="url(#g)"/><path d="M32 38l32 56 32-56h-16L64 68 48 38z" fill="#fff"/></svg>"##;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml; charset=utf-8\r\nCache-Control: public, max-age=86400\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        return stream.write_all(resp.as_bytes());
+    }
+
     let ip_key = peer_addr.ip().to_string();
     let (expected_code, device_name) = state
         .lock()
@@ -787,7 +1006,8 @@ fn handle_client(
 
     if is_root_get {
         if authed {
-            let html = build_mobile_web_app_html(&device_name, &expected_code);
+            let remote_on = state.lock().map(|g| g.remote_enabled).unwrap_or(false);
+            let html = build_mobile_web_app_html(&device_name, &expected_code, remote_on);
             return write_html(&mut stream, "200 OK", &html);
         }
         if has_attempt {
@@ -827,6 +1047,24 @@ fn handle_client(
 
     if req.method == "POST" && req.path == "/api/webdrop/text" {
         return handle_text_upload(&mut stream, &req, &ip_key, state);
+    }
+
+    if req.method == "POST" && req.path == "/api/remote" {
+        let remote_on = state.lock().map(|g| g.remote_enabled).unwrap_or(false);
+        if !remote_on {
+            return write_json(&mut stream, "403 Forbidden", r#"{"ok":false,"error":"尚未啟用遠端遙控（請至設定 → Veyntic 開啟）"}"#);
+        }
+        let action = req.query.get("action").map(|s| s.as_str()).unwrap_or("");
+        return match execute_remote_action(action) {
+            Ok(msg) => {
+                let json = serde_json::json!({ "ok": true, "message": msg }).to_string();
+                write_json(&mut stream, "200 OK", &json)
+            }
+            Err(err) => {
+                let json = serde_json::json!({ "ok": false, "error": err }).to_string();
+                write_json(&mut stream, "400 Bad Request", &json)
+            }
+        };
     }
 
     if req.method == "GET" || req.method == "HEAD" {
@@ -893,11 +1131,29 @@ fn handle_upload(
         .headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let content_len = req
-        .headers
-        .get("content-length")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
+    let content_len: u64 = if is_chunked {
+        0
+    } else {
+        match req.headers.get("content-length") {
+            Some(raw) => match raw.trim().parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => {
+                    return write_json(
+                        stream,
+                        "400 Bad Request",
+                        r#"{"ok":false,"error":"無效的 Content-Length 標頭"}"#,
+                    );
+                }
+            },
+            None => {
+                return write_json(
+                    stream,
+                    "411 Length Required",
+                    r#"{"ok":false,"error":"缺少 Content-Length 標頭"}"#,
+                );
+            }
+        }
+    };
     if !is_chunked && content_len > MAX_UPLOAD_BYTES {
         return write_json(
             stream,
@@ -906,15 +1162,15 @@ fn handle_upload(
         );
     }
 
-    let (receive_dir, convert_heic) = state
+    let (base_receive_dir, convert_heic, auto_classify) = state
         .lock()
-        .map(|g| (g.receive_dir.clone(), g.convert_heic_to_jpg))
-        .unwrap_or_else(|_| (default_receive_dir(), true));
+        .map(|g| (g.receive_dir.clone(), g.convert_heic_to_jpg, g.auto_classify_by_ext))
+        .unwrap_or_else(|_| (default_receive_dir(), true, false));
+    let receive_dir = super::resolve_classified_dir(&base_receive_dir, raw_name, auto_classify);
     let _ = fs::create_dir_all(&receive_dir);
 
-    let dest_path = build_unique_incoming_path(&receive_dir, raw_name);
-    let mut file = match File::create(&dest_path) {
-        Ok(f) => f,
+    let (dest_path, mut file) = match create_unique_incoming_file(&receive_dir, raw_name) {
+        Ok(pair) => pair,
         Err(e) => {
             return write_json(
                 stream,
@@ -954,12 +1210,8 @@ fn handle_upload(
         }
     } else {
         let mut written = 0u64;
-        if !req.leftover.is_empty() {
-            let take = if content_len > 0 {
-                (req.leftover.len() as u64).min(content_len) as usize
-            } else {
-                req.leftover.len()
-            };
+        if content_len > 0 && !req.leftover.is_empty() {
+            let take = (req.leftover.len() as u64).min(content_len) as usize;
             if file.write_all(&req.leftover[..take]).is_err() {
                 drop(file);
                 let _ = fs::remove_file(&dest_path);
@@ -1466,12 +1718,97 @@ fn build_unlock_page_html(device_name: &str) -> String {
     )
 }
 
-fn build_mobile_web_app_html(device_name: &str, code: &str) -> String {
+/// #18 執行來自手機 Web Remote 的白名單媒體／簡報／鎖定指令（免提權原生 Win32 API）。
+pub fn execute_remote_action(action: &str) -> Result<&'static str, String> {
+    use windows::Win32::System::Shutdown::LockWorkStation;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        VK_LEFT, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_RIGHT,
+        VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    };
+
+    let send_vk = |vk: VIRTUAL_KEY| unsafe {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: vk, ..Default::default() },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: vk, dwFlags: KEYEVENTF_KEYUP, ..Default::default() },
+                },
+            },
+        ];
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    };
+
+    match action {
+        "play_pause" => { send_vk(VK_MEDIA_PLAY_PAUSE); Ok("已切換播放／暫停") }
+        "prev" => { send_vk(VK_MEDIA_PREV_TRACK); Ok("已切至上一首") }
+        "next" => { send_vk(VK_MEDIA_NEXT_TRACK); Ok("已切至下一首") }
+        "vol_up" => { send_vk(VK_VOLUME_UP); send_vk(VK_VOLUME_UP); Ok("音量已調高") }
+        "vol_down" => { send_vk(VK_VOLUME_DOWN); send_vk(VK_VOLUME_DOWN); Ok("音量已調低") }
+        "mute" => { send_vk(VK_VOLUME_MUTE); Ok("已切換靜音") }
+        "slide_prev" => { send_vk(VK_LEFT); Ok("簡報上一頁") }
+        "slide_next" => { send_vk(VK_RIGHT); Ok("簡報下一頁") }
+        "lock" => unsafe {
+            let _ = LockWorkStation();
+            Ok("已鎖定電腦")
+        },
+        _ => Err("不支援的遠端指令".into()),
+    }
+}
+
+/// #20 取得附帶類型標籤（熱點／區網／企業網／虛擬網卡）的可用私有 IPv4 清單。
+pub fn list_local_rfc1918_interfaces() -> Vec<(Ipv4Addr, &'static str)> {
+    list_local_rfc1918_ipv4s()
+        .into_iter()
+        .map(|ip| {
+            let o = ip.octets();
+            let label = if o[0] == 192 && o[1] == 168 && o[2] == 137 {
+                "熱點"
+            } else if o[0] == 192 && o[1] == 168 {
+                "區網"
+            } else if o[0] == 10 {
+                "企業/內網"
+            } else {
+                "虛擬/VPN"
+            };
+            (ip, label)
+        })
+        .collect()
+}
+
+fn build_mobile_web_app_html(device_name: &str, code: &str, remote_enabled: bool) -> String {
     let safe_name = html_escape(device_name);
     let safe_code = html_escape(code);
-    format!(
-        r#"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"><title>Veyntic 極速快傳 · {safe_name}</title><style>:root{{--bg:#0a0d14;--card:rgba(22,28,42,.85);--line:rgba(255,255,255,.1);--txt:#f8fafc;--muted:#94a3b8;--acc:#38bdf8;--acc2:#6366f1;--ok:#34d399}}*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(circle at 20% 0%,#172554 0%,#0a0d14 55%);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:16px 16px 36px}}.wrap{{max-width:520px;margin:0 auto}}.hdr{{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}}.brand{{font-size:19px;font-weight:700}}.sub{{font-size:12px;color:var(--muted)}}.pill{{font-size:11px;padding:4px 10px;border-radius:999px;background:rgba(52,211,153,.16);color:var(--ok);border:1px solid rgba(52,211,153,.35)}}.tabs{{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;background:rgba(255,255,255,.04);padding:4px;border-radius:14px;border:1px solid var(--line)}}.tab{{border:0;background:transparent;color:var(--muted);padding:10px;border-radius:11px;font-size:14px;font-weight:600;cursor:pointer}}.tab.on{{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff}}.card{{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px;margin-bottom:12px;backdrop-filter:blur(16px)}}.grid2{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}.drop{{border:1.5px dashed rgba(56,189,248,.5);border-radius:16px;padding:18px 12px;text-align:center;background:rgba(56,189,248,.07);cursor:pointer}}.drop.alt{{border-color:rgba(99,102,241,.55);background:rgba(99,102,241,.08)}}.btn{{border:0;border-radius:12px;padding:10px 14px;font-size:14px;font-weight:600;color:#fff;background:linear-gradient(135deg,var(--acc),var(--acc2));cursor:pointer;text-decoration:none;display:inline-block;text-align:center}}.btn.sec{{background:rgba(255,255,255,.09);color:var(--txt);border:1px solid var(--line)}}textarea{{width:100%;min-height:76px;border-radius:12px;border:1px solid var(--line);background:rgba(10,13,20,.7);color:#fff;padding:11px;font-size:15px}}.row{{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:10px}}.bar{{height:7px;background:rgba(255,255,255,.1);border-radius:999px;overflow:hidden;margin-top:10px;display:none}}.bar>div{{height:100%;width:0%;background:linear-gradient(90deg,var(--acc),var(--ok))}}.item{{padding:12px;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);margin-top:10px}}.item-top{{display:flex;align-items:center;justify-content:space-between;gap:10px}}.thumb{{width:100%;max-height:240px;object-fit:contain;border-radius:10px;margin-top:10px;background:rgba(0,0,0,.35)}}.toast{{font-size:13px;color:var(--ok);margin-top:8px;min-height:18px}}.hide{{display:none}}</style></head><body><div class="wrap"><div class="hdr"><div><div class="brand">Veyntic 極速快傳</div><div class="sub">已連線電腦：{safe_name}</div></div><div class="pill" id="netState">區網直連</div></div><div class="tabs"><button class="tab on" id="tabSend" onclick="showTab('send')">傳送到電腦</button><button class="tab" id="tabRecv" onclick="showTab('recv')">從電腦接收 (<span id="shareCnt">0</span>)</button></div><div id="paneSend"><div class="card"><div class="grid2"><div class="drop" onclick="document.getElementById('photoPick').click()"><b>選取照片</b><div style="font-size:12px;color:var(--muted);margin-top:4px">原畫質相簿／相機</div></div><div class="drop alt" onclick="document.getElementById('filePick').click()"><b>選取檔案</b><div style="font-size:12px;color:var(--muted);margin-top:4px">文件、影片、壓縮檔</div></div></div><input id="photoPick" type="file" accept="image/*" multiple style="display:none" onchange="uploadFiles(this.files,this)"><input id="filePick" type="file" multiple style="display:none" onchange="uploadFiles(this.files,this)"><div class="bar" id="upBar"><div id="upFill"></div></div><div class="toast" id="upMsg"></div></div><div class="card"><div style="font-size:13.5px;font-weight:600;margin-bottom:8px">傳送文字／網址到電腦</div><textarea id="txtBox" placeholder="貼上文字或網址，一鍵傳送至電腦…"></textarea><div class="row"><button class="btn sec" onclick="document.getElementById('txtBox').value=''">清空</button><button class="btn" onclick="sendText()">傳送文字</button></div></div></div><div id="paneRecv" class="hide"><div class="card"><div class="row" style="margin-top:0"><div style="font-size:14px;font-weight:600">電腦分享給手機的項目</div><button class="btn sec" style="padding:6px 10px;font-size:12px" onclick="refreshStatus()">重新整理</button></div><div id="shareList" style="margin-top:8px;color:var(--muted);font-size:13px">尚無待領取項目。</div></div></div></div><script>const CODE='{safe_code}';function showTab(w){{document.getElementById('paneSend').className=w==='send'?'':'hide';document.getElementById('paneRecv').className=w==='recv'?'':'hide';document.getElementById('tabSend').className='tab'+(w==='send'?' on':'');document.getElementById('tabRecv').className='tab'+(w==='recv'?' on':'');if(w==='recv')refreshStatus();}}function fmtSize(n){{if(n>=1048576)return (n/1048576).toFixed(2)+' MB';if(n>=1024)return (n/1024).toFixed(1)+' KB';return n+' B';}}function esc(s){{return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}}function uploadOne(f,i,tot){{return new Promise((res,rej)=>{{const x=new XMLHttpRequest();x.open('POST','/api/webdrop/upload?code='+encodeURIComponent(CODE)+'&name='+encodeURIComponent(f.name));x.upload.onprogress=e=>{{if(e.lengthComputable){{const p=Math.round((e.loaded/e.total)*100);document.getElementById('upFill').style.width=p+'%';document.getElementById('upMsg').textContent='傳送第 '+(i+1)+'/'+tot+' 個：'+f.name+' ('+p+'%)';}}}};x.onload=()=>x.status>=200&&x.status<300?res():rej(new Error('HTTP '+x.status));x.onerror=()=>rej(new Error('網路中斷'));x.send(f);}});}}async function uploadFiles(files,inputEl){{if(!files||!files.length)return;document.getElementById('upBar').style.display='block';try{{for(let i=0;i<files.length;i++)await uploadOne(files[i],i,files.length);document.getElementById('upFill').style.width='100%';document.getElementById('upMsg').textContent='✓ 已傳送 '+files.length+' 個項目至電腦！';if(inputEl)inputEl.value='';refreshStatus();}}catch(e){{document.getElementById('upMsg').textContent='傳送失敗：'+e.message;}}}}async function sendText(){{const b=document.getElementById('txtBox'),t=b.value.trim();if(!t)return;try{{const r=await fetch('/api/webdrop/text?code='+encodeURIComponent(CODE),{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{text:t}})}});if(!r.ok)throw new Error('HTTP '+r.status);b.value='';document.getElementById('upMsg').textContent='✓ 文字已傳送至電腦！';}}catch(e){{document.getElementById('upMsg').textContent='傳送失敗：'+e.message;}}}}function copyText(txt){{if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(txt).then(()=>alert('已複製到手機剪貼簿')).catch(()=>prompt('請長按複製：',txt));else prompt('請長按複製：',txt);}}let lastSharesSig='';async function refreshStatus(){{try{{const r=await fetch('/api/webdrop/status?code='+encodeURIComponent(CODE));if(!r.ok)return;const d=await r.json();const shares=d.shares||[];document.getElementById('shareCnt').textContent=shares.length;const sig=JSON.stringify(shares.map(s=>[s.id,s.size,s.title]));if(sig===lastSharesSig)return;lastSharesSig=sig;const sl=document.getElementById('shareList');if(!shares.length){{sl.innerHTML='尚無待領取項目。';return;}}sl.innerHTML=shares.map(s=>{{const isTxt=s.kind==='text'||s.kind==='url';const isImg=s.kind==='image';const dlUrl='/api/webdrop/download?code='+encodeURIComponent(CODE)+'&id='+encodeURIComponent(s.id);const btn=isTxt?'<button class="btn" style="padding:7px 11px;font-size:12.5px" data-copy="'+esc(s.text)+'" onclick="copyText(this.getAttribute(\'data-copy\'))">一鍵複製</button>':'<a class="btn" style="padding:7px 11px;font-size:12.5px" href="'+dlUrl+'">'+(isImg?'下載原圖':'下載')+'</a>';const preview=isImg?'<img class="thumb" src="'+dlUrl+'&inline=1" alt="'+esc(s.title)+'">':'';return '<div class="item"><div class="item-top"><div><div style="font-size:14px;font-weight:600;word-break:break-all">'+esc(s.title)+'</div><div style="font-size:11.5px;color:var(--muted)">'+fmtSize(s.size)+'</div></div>'+btn+'</div>'+preview+'</div>';}}).join('');}}catch(e){{}}}}refreshStatus();setInterval(refreshStatus,3000);</script></body></html>"#
-    )
+    let remote_section = if remote_enabled {
+        format!(
+            r#"<div style="margin:14px 0;padding:14px;border-radius:14px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12)">
+<div style="font-weight:600;margin-bottom:10px">遠端遙控面板</div>
+<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+<button onclick="rm('prev')" style="padding:12px;border-radius:10px;border:0;background:#2a3240;color:#fff">⏮ 上一首</button>
+<button onclick="rm('play_pause')" style="padding:12px;border-radius:10px;border:0;background:#3a7afe;color:#fff">⏯ 播放/暫停</button>
+<button onclick="rm('next')" style="padding:12px;border-radius:10px;border:0;background:#2a3240;color:#fff">⏭ 下一首</button>
+<button onclick="rm('vol_down')" style="padding:12px;border-radius:10px;border:0;background:#2a3240;color:#fff">🔉 音量-</button>
+<button onclick="rm('mute')" style="padding:12px;border-radius:10px;border:0;background:#2a3240;color:#fff">🔇 靜音</button>
+<button onclick="rm('vol_up')" style="padding:12px;border-radius:10px;border:0;background:#2a3240;color:#fff">🔊 音量+</button>
+<button onclick="rm('slide_prev')" style="padding:12px;border-radius:10px;border:0;background:#2a3240;color:#fff">◀ 簡報上頁</button>
+<button onclick="rm('slide_next')" style="padding:12px;border-radius:10px;border:0;background:#2a3240;color:#fff">▶ 簡報下頁</button>
+<button onclick="if(confirm('確定鎖定電腦？'))rm('lock')" style="padding:12px;border-radius:10px;border:0;background:#6b2a34;color:#fff">🔒 鎖定</button>
+</div><div id="rm-msg" style="margin-top:8px;font-size:12px;opacity:.8"></div></div>
+<script>async function rm(a){{try{{const r=await fetch('/api/remote?action='+a+'&code={safe_code}',{{method:'POST'}});const j=await r.json();document.getElementById('rm-msg').textContent=j.message||j.error||'OK';}}catch(e){{document.getElementById('rm-msg').textContent='連線失敗';}}}}</script>"#
+        )
+    } else {
+        String::new()
+    };
+    let html = format!(
+        r###"<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover"><meta name="theme-color" content="#0a0d14" media="(prefers-color-scheme: dark)"><meta name="theme-color" content="#f1f5f9" media="(prefers-color-scheme: light)"><link rel="manifest" href="/manifest.json"><link rel="icon" type="image/svg+xml" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.svg"><title>Veyntic 極速快傳 · {safe_name}</title><style>:root{{--bg:#0a0d14;--bg2:#172554;--card:rgba(22,28,42,.85);--line:rgba(255,255,255,.1);--txt:#f8fafc;--muted:#94a3b8;--acc:#38bdf8;--acc2:#6366f1;--ok:#34d399;--input-bg:rgba(10,13,20,.7)}}@media(prefers-color-scheme:light){{:root{{--bg:#f1f5f9;--bg2:#dbeafe;--card:rgba(255,255,255,.92);--line:rgba(15,23,42,.12);--txt:#0f172a;--muted:#475569;--acc:#0284c7;--acc2:#4f46e5;--ok:#059669;--input-bg:rgba(241,245,249,.9)}}}}*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;background:radial-gradient(circle at 20% 0%,var(--bg2) 0%,var(--bg) 55%);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:16px 16px 36px}}.wrap{{max-width:520px;margin:0 auto}}.hdr{{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}}.brand{{font-size:19px;font-weight:700}}.sub{{font-size:12px;color:var(--muted)}}.pill{{font-size:11px;padding:4px 10px;border-radius:999px;background:rgba(52,211,153,.16);color:var(--ok);border:1px solid rgba(52,211,153,.35)}}.tabs{{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;background:rgba(255,255,255,.04);padding:4px;border-radius:14px;border:1px solid var(--line)}}.tab{{border:0;background:transparent;color:var(--muted);padding:10px;border-radius:11px;font-size:14px;font-weight:600;cursor:pointer}}.tab.on{{background:linear-gradient(135deg,var(--acc),var(--acc2));color:#fff}}.card{{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px;margin-bottom:12px;backdrop-filter:blur(16px)}}.grid2{{display:grid;grid-template-columns:1fr 1fr;gap:10px}}.drop{{border:1.5px dashed rgba(56,189,248,.5);border-radius:16px;padding:18px 12px;text-align:center;background:rgba(56,189,248,.07);cursor:pointer}}.drop.alt{{border-color:rgba(99,102,241,.55);background:rgba(99,102,241,.08)}}.btn{{border:0;border-radius:12px;padding:10px 14px;font-size:14px;font-weight:600;color:#fff;background:linear-gradient(135deg,var(--acc),var(--acc2));cursor:pointer;text-decoration:none;display:inline-block;text-align:center}}.btn.sec{{background:rgba(128,128,128,.15);color:var(--txt);border:1px solid var(--line)}}textarea{{width:100%;min-height:76px;border-radius:12px;border:1px solid var(--line);background:var(--input-bg);color:var(--txt);padding:11px;font-size:15px}}.row{{display:flex;gap:8px;align-items:center;justify-content:space-between;margin-top:10px}}.bar{{height:7px;background:rgba(255,255,255,.1);border-radius:999px;overflow:hidden;margin-top:10px;display:none}}.bar>div{{height:100%;width:0%;background:linear-gradient(90deg,var(--acc),var(--ok))}}.item{{padding:12px;border-radius:14px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);margin-top:10px}}.item-top{{display:flex;align-items:center;justify-content:space-between;gap:10px}}.thumb{{width:100%;max-height:240px;object-fit:contain;border-radius:10px;margin-top:10px;background:rgba(0,0,0,.35)}}.toast{{font-size:13px;color:var(--ok);margin-top:8px;min-height:18px}}.hide{{display:none}}</style></head><body><div class="wrap"><div class="hdr"><div><div class="brand">Veyntic 極速快傳</div><div class="sub">已連線電腦：{safe_name}</div></div><div class="pill" id="netState">區網直連</div></div><div class="tabs"><button class="tab on" id="tabSend" onclick="showTab('send')">傳送到電腦</button><button class="tab" id="tabRecv" onclick="showTab('recv')">從電腦接收 (<span id="shareCnt">0</span>)</button></div><div id="paneSend"><div class="card"><div class="grid2"><div class="drop" onclick="document.getElementById('photoPick').click()"><b>選取照片</b><div style="font-size:12px;color:var(--muted);margin-top:4px">原畫質相簿／相機</div></div><div class="drop alt" onclick="document.getElementById('filePick').click()"><b>選取檔案</b><div style="font-size:12px;color:var(--muted);margin-top:4px">文件、影片、壓縮檔</div></div></div><input id="photoPick" type="file" accept="image/*" multiple style="display:none" onchange="uploadFiles(this.files,this)"><input id="filePick" type="file" multiple style="display:none" onchange="uploadFiles(this.files,this)"><div class="bar" id="upBar"><div id="upFill"></div></div><div class="toast" id="upMsg"></div></div><div class="card"><div style="font-size:13.5px;font-weight:600;margin-bottom:8px">傳送文字／網址到電腦</div><textarea id="txtBox" placeholder="貼上文字或網址，一鍵傳送至電腦…"></textarea><div class="row"><button class="btn sec" onclick="document.getElementById('txtBox').value=''">清空</button><button class="btn" onclick="sendText()">傳送文字</button></div></div></div><div id="paneRecv" class="hide"><div class="card"><div class="row" style="margin-top:0"><div style="font-size:14px;font-weight:600">電腦分享給手機的項目</div><button class="btn sec" style="padding:6px 10px;font-size:12px" onclick="refreshStatus()">重新整理</button></div><div id="shareList" style="margin-top:8px;color:var(--muted);font-size:13px">尚無待領取項目。</div></div></div></div><script>const CODE='{safe_code}';function showTab(w){{document.getElementById('paneSend').className=w==='send'?'':'hide';document.getElementById('paneRecv').className=w==='recv'?'':'hide';document.getElementById('tabSend').className='tab'+(w==='send'?' on':'');document.getElementById('tabRecv').className='tab'+(w==='recv'?' on':'');if(w==='recv')refreshStatus();}}function fmtSize(n){{if(n>=1048576)return (n/1048576).toFixed(2)+' MB';if(n>=1024)return (n/1024).toFixed(1)+' KB';return n+' B';}}function esc(s){{return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}}function uploadOne(f,i,tot){{return new Promise((res,rej)=>{{const x=new XMLHttpRequest();x.open('POST','/api/webdrop/upload?code='+encodeURIComponent(CODE)+'&name='+encodeURIComponent(f.name));x.upload.onprogress=e=>{{if(e.lengthComputable){{const p=Math.round((e.loaded/e.total)*100);document.getElementById('upFill').style.width=p+'%';document.getElementById('upMsg').textContent='傳送第 '+(i+1)+'/'+tot+' 個：'+f.name+' ('+p+'%)';}}}};x.onload=()=>x.status>=200&&x.status<300?res():rej(new Error('HTTP '+x.status));x.onerror=()=>rej(new Error('網路中斷'));x.send(f);}});}}async function uploadFiles(files,inputEl){{if(!files||!files.length)return;document.getElementById('upBar').style.display='block';try{{for(let i=0;i<files.length;i++)await uploadOne(files[i],i,files.length);document.getElementById('upFill').style.width='100%';document.getElementById('upMsg').textContent='✓ 已傳送 '+files.length+' 個項目至電腦！';if(inputEl)inputEl.value='';refreshStatus();}}catch(e){{document.getElementById('upMsg').textContent='傳送失敗：'+e.message;}}}}async function sendText(){{const b=document.getElementById('txtBox'),t=b.value.trim();if(!t)return;try{{const r=await fetch('/api/webdrop/text?code='+encodeURIComponent(CODE),{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{text:t}})}});if(!r.ok)throw new Error('HTTP '+r.status);b.value='';document.getElementById('upMsg').textContent='✓ 文字已傳送至電腦！';}}catch(e){{document.getElementById('upMsg').textContent='傳送失敗：'+e.message;}}}}function copyText(txt){{if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(txt).then(()=>alert('已複製到手機剪貼簿')).catch(()=>prompt('請長按複製：',txt));else prompt('請長按複製：',txt);}}let pollTimer=null;let lastSharesSig='';async function refreshStatus(){{try{{const r=await fetch('/api/webdrop/status?code='+encodeURIComponent(CODE));if(r.status===403||r.status===429){{if(pollTimer){{clearInterval(pollTimer);pollTimer=null;}}const ns=document.getElementById('netState');if(ns){{ns.textContent='配對碼已失效';ns.style.color='#f87171';ns.style.borderColor='rgba(248,113,113,.4)';}}return;}}if(!r.ok)return;const d=await r.json();const shares=d.shares||[];document.getElementById('shareCnt').textContent=shares.length;const sig=JSON.stringify(shares.map(s=>[s.id,s.size,s.title]));if(sig===lastSharesSig)return;lastSharesSig=sig;const sl=document.getElementById('shareList');if(!shares.length){{sl.innerHTML='尚無待領取項目。';return;}}sl.innerHTML=shares.map(s=>{{const isTxt=s.kind==='text'||s.kind==='url';const isImg=s.kind==='image';const dlUrl='/api/webdrop/download?code='+encodeURIComponent(CODE)+'&id='+encodeURIComponent(s.id);const btn=isTxt?'<button class="btn" style="padding:7px 11px;font-size:12.5px" data-copy="'+esc(s.text)+'" onclick="copyText(this.getAttribute(\'data-copy\'))">一鍵複製</button>':'<a class="btn" style="padding:7px 11px;font-size:12.5px" href="'+dlUrl+'">'+(isImg?'下載原圖':'下載')+'</a>';const preview=isImg?'<img class="thumb" src="'+dlUrl+'&inline=1" alt="'+esc(s.title)+'">':'';return '<div class="item"><div class="item-top"><div><div style="font-size:14px;font-weight:600;word-break:break-all">'+esc(s.title)+'</div><div style="font-size:11.5px;color:var(--muted)">'+fmtSize(s.size)+'</div></div>'+btn+'</div>'+preview+'</div>';}}).join('');}}catch(e){{}}}}refreshStatus();pollTimer=setInterval(refreshStatus,3000);</script></body></html>"###
+    );
+    html.replace("</body>", &format!("{remote_section}</body>"))
 }
 
 #[cfg(test)]
@@ -1574,5 +1911,24 @@ mod tests {
             sanitize_relative_path(base, "docs/readme.txt"),
             Some(base.join("docs").join("readme.txt"))
         );
+    }
+
+    #[test]
+    fn sanitizes_windows_reserved_names_and_creates_unique_files() {
+        let dir = std::env::temp_dir().join(format!("veyntic_wd_resv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p_nul = build_unique_incoming_path(&dir, "NUL.jpg");
+        assert_eq!(p_nul.file_name().and_then(|s| s.to_str()), Some("_NUL.jpg"));
+        let p_con = build_unique_incoming_path(&dir, "con.txt");
+        assert_eq!(p_con.file_name().and_then(|s| s.to_str()), Some("_con.txt"));
+
+        let (p1, _f1) = create_unique_incoming_file(&dir, "dup.bin").unwrap();
+        let (p2, _f2) = create_unique_incoming_file(&dir, "dup.bin").unwrap();
+        assert_ne!(p1, p2);
+        assert!(p1.exists() && p2.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -44,6 +44,7 @@ pub enum ExtPickKind {
     SendFileToPeer(String),
     ShareTransferFile,
     ShareTransferPhoto,
+    ShelfAdd,
 }
 
 /// Everything that arrives from other threads. A number in front is the turn it belongs to.
@@ -120,6 +121,10 @@ pub enum Msg {
     ExtPathPicked(ExtPickKind, Option<PathBuf>),
     /// 即時字幕懸浮條拖曳後的新座標（同步回主執行緒記憶體設定）。
     ExtTranslatePos(i32, i32),
+    /// 背景剪貼簿截圖（壓縮 PNG）或文字準備完成。
+    ExtClipboardPrepared(Result<(Vec<u8>, Option<std::path::PathBuf>), String>),
+    /// 通用背景非同步擴充任務回報（kind: 0=膠囊提示, 1=更新延遲報告, 2=更新公網IP, 3=複製內容並提示）。
+    ExtAsyncResult { kind: u8, title: String, body: String },
 }
 
 /// A way back to the interface's thread, which it wakes up.

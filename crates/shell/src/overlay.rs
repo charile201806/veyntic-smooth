@@ -86,7 +86,7 @@ pub fn panel_owner(w: &What) -> Option<Island> {
     }
 }
 pub fn in_the_middle(w: &What) -> bool {
-    matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher)
+    matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher | What::Palette)
 }
 
 /// Room around the bar for its shadow, for magnified apps and for the light where the pointer calls it.
@@ -234,7 +234,9 @@ pub struct Overlay {
     /// Pixels at the right end of that edge which are left to the buttons of a window.
     spared: i32,
     /// What a tray icon has opened, while this is to stay below it.
-    guest: isize,
+    tray_guest: isize,
+    /// 例外不覆蓋規則指定退至後方的目標視窗，與系統匣選單退讓互不覆寫。
+    rule_guest: isize,
     hide_at: Option<Instant>,
     /// The showing window is gone from the screen.
     out: bool,
@@ -313,7 +315,8 @@ impl Overlay {
             unseen: false,
             kept_off: covered,
             spared: 0,
-            guest: 0,
+            tray_guest: 0,
+            rule_guest: 0,
             hide_at: None,
             out: false,
             seam: crate::seam::Seam::new(m.x, m.y, m.w, m.h),
@@ -373,7 +376,7 @@ impl Overlay {
     /// 更新底緣 2px 無縫遮色層（僅於有最大化視窗且非全螢幕獨佔時顯示，並固定位於工作列下方）。
     pub fn sync_seam(&mut self, active: bool, force: bool) {
         let anchor = if !self.out { self.show } else { self.input };
-        let behind_guest = self.guest != 0 && smooth_platform::wins::exists(self.guest);
+        let behind_guest = self.effective_guest() != 0;
         if let Some(seam) = &mut self.seam {
             seam.sync(active, force, anchor, behind_guest);
         }
@@ -1332,22 +1335,47 @@ impl Overlay {
             self.lift_up(self.input);
         }
         if let Some(seam) = &self.seam {
-            let behind_guest = self.guest != 0 && smooth_platform::wins::exists(self.guest);
+            let behind_guest = self.effective_guest() != 0;
             seam.stack_below(if !self.out { self.show } else { self.input }, behind_guest);
         }
     }
+    fn effective_guest(&self) -> isize {
+        if self.tray_guest != 0 && smooth_platform::wins::exists(self.tray_guest) {
+            self.tray_guest
+        } else if self.rule_guest != 0 && smooth_platform::wins::exists(self.rule_guest) {
+            self.rule_guest
+        } else {
+            0
+        }
+    }
     fn lift_up(&self, h: isize) {
-        if self.guest != 0 && smooth_platform::wins::exists(self.guest) {
-            win::below(h, self.guest);
+        let g = self.effective_guest();
+        if g != 0 {
+            win::below(h, g);
         } else {
             win::raise(h);
         }
     }
-    /// Stay below this window, or go on top again (0).
-    pub fn make_way(&mut self, guest: isize) {
-        if std::mem::replace(&mut self.guest, guest) != guest {
+    /// 系統匣選單退讓：獨立於例外軟體規則，關閉選單時不會抹除 `rule_guest`。
+    pub fn make_way_tray(&mut self, guest: isize) {
+        let prev = self.effective_guest();
+        self.tray_guest = guest;
+        if self.effective_guest() != prev || guest != 0 {
             self.raise();
         }
+    }
+    /// 例外不覆蓋規則退讓：獨立於系統匣選單退讓。
+    pub fn make_way_rule(&mut self, guest: isize) {
+        let prev = self.effective_guest();
+        self.rule_guest = guest;
+        if self.effective_guest() != prev {
+            self.raise();
+        }
+    }
+    /// Stay below this window, or go on top again (0).
+    #[allow(dead_code)]
+    pub fn make_way(&mut self, guest: isize) {
+        self.make_way_tray(guest);
     }
 }
 

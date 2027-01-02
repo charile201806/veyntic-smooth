@@ -31,6 +31,8 @@ pub enum What {
     Code,
     /// What was copied, to choose from.
     Clips,
+    /// #1 全域懸浮指令面板（Alt+Space）
+    Palette,
     /// The screenshot that was just taken.
     Shot,
     /// A new version, and what is new in it.
@@ -101,10 +103,12 @@ pub enum Page {
     Privacy,
     /// Veyntic 擴充功能與視窗例外規則設定。
     Veyntic,
+    /// #47 互動使用說明、快捷鍵速查表與唯讀診斷中心。
+    Help,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 15] = [
+    pub const ALL: [Page; 16] = [
         Page::General,
         Page::Look,
         Page::Bar,
@@ -119,6 +123,7 @@ impl Page {
         Page::Feeds,
         Page::Privacy,
         Page::Veyntic,
+        Page::Help,
         Page::About,
     ];
 }
@@ -164,6 +169,14 @@ pub enum Field {
     TransferAlias,
     /// 跨裝置快傳原地輸入欲傳送的文字或網址。
     TransferText,
+    /// #1 全域懸浮指令面板搜尋輸入欄。
+    Palette,
+    /// #28 快速收件匣筆記輸入欄。
+    InboxNote,
+    /// #25 剪貼簿自訂忽略來源程式輸入欄。
+    ClipIgnoreExe,
+    /// #48 新增／儲存工作列配置檔名稱輸入欄。
+    ProfileName,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -227,15 +240,39 @@ pub struct TransferPeerUi {
     pub port: u16,
 }
 
+/// 暫存檔生命週期守衛：在背景 LocalSend 傳送與 UI 引用皆結束後才自動刪除暫存檔。
+#[derive(Debug)]
+pub struct TempFileDrop {
+    pub path: std::path::PathBuf,
+}
+impl Drop for TempFileDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TempFileGuard(pub std::sync::Arc<TempFileDrop>);
+impl TempFileGuard {
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self(std::sync::Arc::new(TempFileDrop { path }))
+    }
+}
+impl PartialEq for TempFileGuard {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.path == other.0.path
+    }
+}
+
 /// 跨裝置快傳「先選內容、再選裝置」的待傳送項目。
 #[derive(Clone, Debug, PartialEq)]
 pub enum StagedTransferUi {
     /// 已選取的本機檔案或照片
-    File { path: String, label: String, is_photo: bool },
+    File { path: String, label: String, is_photo: bool, web_share_id: Option<String> },
     /// 已輸入或從剪貼簿讀取的文字／網址
-    Text(String),
-    /// 已從剪貼簿擷取的 PNG 截圖暫存檔
-    ClipboardImage { temp_path: String, label: String },
+    Text { text: String, web_share_id: Option<String> },
+    /// 已從剪貼簿擷取的 PNG 截圖暫存檔（採引用計數防背景傳送 Use-After-Delete）
+    ClipboardImage { temp_file: TempFileGuard, label: String, web_share_id: Option<String> },
 }
 
 /// 待確認的 LocalSend 收檔請求。
@@ -293,6 +330,110 @@ pub enum ExtAct {
     // v3.8.1 兩步驟快傳（先選內容、再選裝置）
     SendStagedToPeer(String),
     ClearStagedTransfer,
+    NextTransferPeersPage,
+    // === 29 項新功能擴充動作 ===
+    OpenPalette,
+    TogglePaletteEnabled,
+    ToggleBarWheelVolume,
+    ToggleHotCorners,
+    ToggleWebRemote,
+    ToggleExplorerContextMenu,
+    CycleTransferIp,
+    CycleTransferAutoAction,
+    ToggleCompressClipboardPng,
+    ClearTransferHistory,
+    ToggleClipSecretGuard,
+    ToggleClipSecretAutoClear,
+    RemoveClipIgnoreExe(String),
+    ToggleTranslateMicMix,
+    StepTranslateFontSize(i32),
+    StepTranslateOpacity(i32),
+    ToggleTranslateShowOriginal,
+    ExportTranscript(bool), // true = .srt, false = .md
+    ToggleMeetingJoinCapsule,
+    ToggleEyeCare,
+    StepEyeCareInterval(i32),
+    ToggleAutoProfileSwitch,
+    SaveProfileNow,
+    LoadProfile(String),
+    DeleteProfile(String),
+    ToggleAwake(Option<u64>), // Some(mins) or None
+    SnapFrontWindow(u8),
+    ToggleFrontTopmost,
+    CycleFrontOpacity,
+    ThrowFrontMonitor(i32),
+    UndoSnap,
+    CaptureLayout,
+    RestoreLayout(String),
+    ScreenPinCapture,
+    ScreenOcrCapture,
+    OpenPixelRuler,
+    CycleColorFormat,
+    NewStickyNote,
+    QuickImageCleanJpg,
+    QuickImageMergePdf,
+    ShelfAddPick,
+    ShelfRemove(usize),
+    ShelfClear,
+    ShelfDragOut,
+    ShelfSendAllToTransfer,
+    RefreshDiagnostics,
+    CopyDiagnostics,
+    AppendInboxNote(String),
+    // #23/#24 剪貼簿文字轉換與順序貼上佇列
+    StashTransform(u64, smooth_core::text_ops::TextTransform),
+    PasteQueueAdd(u64),
+    PasteQueueNext,
+    PasteQueueClear,
+    // === v3.9.0 全方位擴充動作（38 項＋接線補完）===
+    BindProfileToTopology(String, bool),
+    StartQuickReminder(u64, String),
+    ToggleTodoSubtask(usize, usize),
+    CycleTodoRepeat(usize),
+    ToggleWorklog,
+    ToggleMeetingPreAlert,
+    MergeRecentClips,
+    ShelfBatchRenamePrefix,
+    ShelfUndoRename,
+    ToggleBossKey,
+    JumpCursorNextMonitor,
+    ToggleAppMonitorRules,
+    ToggleMiniMediaCorner,
+    CycleAudioOutput,
+    ToggleMicIndicator,
+    ToggleMicMute,
+    ToggleTimerCorner,
+    ToggleSpotlight,
+    StartScreenAnnotate,
+    CycleAmbientSound,
+    ToggleHeadsetLowBatteryAlert,
+    ToggleTransferAutoClassify,
+    TogglePinPeer(String),
+    ToggleTransferSound,
+    ComputeFileHash,
+    QuickImageCompressKb(u32),
+    QuickImageGrid3x3,
+    PinQrFromText(String),
+    PinQrFromClipboard,
+    ToggleNetworkDropAlert,
+    RunLatencyCheck,
+    FetchPublicIpOnce,
+    ExportThemeJson,
+    ImportThemeJson,
+    ToggleAutoThemeSchedule,
+    StepAutoThemeHour(bool, i32),
+    ToggleLowBatterySaver,
+    PickCustomPillBadge,
+    ClearCustomPillBadge,
+    UndoConfigChange,
+    ToggleTwHolidayCapsule,
+    TogglePowerChangeToast,
+    ExportBackupBundle,
+    ImportBackupBundle,
+    ToggleClipAiAssist,
+    StashAiAssist(u64, bool),
+    ScreenOcrTableCapture(bool),
+    ExportTodayWorklog,
 }
 
 /// Veyntic 擴充功能的介面狀態快照。
@@ -307,6 +448,7 @@ pub struct ExtState {
     pub transfer_qr_open: bool,
     pub transfer_peers: Vec<TransferPeerUi>,
     pub transfer_peers_open: bool,
+    pub transfer_peers_page: usize,
     pub transfer_text_open: bool,
     pub transfer_receive_dir: String,
     pub transfer_alias: String,
@@ -350,6 +492,69 @@ pub struct ExtState {
     pub show_antigravity_quota: bool,
     pub antigravity_used_pct: u32,
     pub antigravity_cli_version: Option<String>,
+    // === 29 項新功能介面狀態 ===
+    pub command_palette_enabled: bool,
+    pub bar_wheel_volume_enabled: bool,
+    pub hot_corners_enabled: bool,
+    pub web_remote_enabled: bool,
+    pub explorer_context_menu_enabled: bool,
+    pub transfer_auto_action: u8, // 0=None, 1=OpenFolder, 2=CopyPath
+    pub transfer_compress_clipboard_png: bool,
+    pub transfer_available_ips: Vec<(String, String)>,
+    pub transfer_history: Vec<(String, String, String, String)>, // (ts, dir, label, target)
+    pub clipboard_secret_guard_enabled: bool,
+    pub clipboard_secret_auto_clear: bool,
+    pub clipboard_ignore_exes: Vec<String>,
+    pub translate_mic_mix_enabled: bool,
+    pub translate_font_size: u16,
+    pub translate_bg_opacity: u8,
+    pub translate_show_original: bool,
+    pub translate_transcript_count: usize,
+    pub meeting_join_capsule_enabled: bool,
+    pub eye_care_enabled: bool,
+    pub eye_care_interval_mins: u32,
+    pub auto_profile_switch_enabled: bool,
+    pub saved_profiles: Vec<String>,
+    pub saved_layouts: Vec<String>,
+    pub awake_active: bool,
+    pub awake_remaining_label: String,
+    pub picker_color_format: u8, // 0=HEX, 1=RGB, 2=HSL, 3=OKLCH
+    pub shelf_files: Vec<String>,
+    pub paste_queue: std::collections::VecDeque<u64>,
+    pub diagnostics_report: String,
+    // === v3.9.0 介面狀態 ===
+    pub active_profile_name: String,
+    pub profile_single_screen: String,
+    pub profile_multi_screen: String,
+    pub clipboard_ai_assist_enabled: bool,
+    pub worklog_enabled: bool,
+    pub meeting_pre_alert_enabled: bool,
+    pub recent_multi_copy_count: usize,
+    pub last_rename_undo_available: bool,
+    pub boss_hidden_active: bool,
+    pub app_monitor_rules_enabled: bool,
+    pub mini_media_corner_enabled: bool,
+    pub mic_indicator_enabled: bool,
+    pub timer_corner_enabled: bool,
+    pub spotlight_active: bool,
+    pub ambient_preset: u8,
+    pub headset_low_battery_alert_enabled: bool,
+    pub transfer_auto_classify_ext: bool,
+    pub transfer_sound_enabled: bool,
+    pub pinned_transfer_peers: Vec<String>,
+    pub network_drop_alert_enabled: bool,
+    pub latency_report: String,
+    pub public_ip_report: String,
+    pub auto_theme_schedule_enabled: bool,
+    pub auto_theme_light_hour: u8,
+    pub auto_theme_dark_hour: u8,
+    pub low_battery_saver_enabled: bool,
+    pub custom_pill_badge_path: Option<String>,
+    pub config_undo_count: usize,
+    pub tw_holiday_capsule_enabled: bool,
+    pub tw_holiday_label: String,
+    pub power_change_toast_enabled: bool,
+    pub timer_reminder_label: Option<String>,
 }
 
 impl Default for ExtState {
@@ -362,6 +567,7 @@ impl Default for ExtState {
             transfer_qr_open: false,
             transfer_peers: vec![],
             transfer_peers_open: false,
+            transfer_peers_page: 0,
             transfer_text_open: false,
             transfer_receive_dir: String::new(),
             transfer_alias: veyntic_ext::transfer::default_device_name(),
@@ -400,6 +606,67 @@ impl Default for ExtState {
             show_antigravity_quota: true,
             antigravity_used_pct: 0,
             antigravity_cli_version: None,
+            command_palette_enabled: true,
+            bar_wheel_volume_enabled: true,
+            hot_corners_enabled: false,
+            web_remote_enabled: false,
+            explorer_context_menu_enabled: false,
+            transfer_auto_action: 0,
+            transfer_compress_clipboard_png: true,
+            transfer_available_ips: vec![],
+            transfer_history: vec![],
+            clipboard_secret_guard_enabled: true,
+            clipboard_secret_auto_clear: false,
+            clipboard_ignore_exes: vec![],
+            translate_mic_mix_enabled: false,
+            translate_font_size: 22,
+            translate_bg_opacity: 205,
+            translate_show_original: true,
+            translate_transcript_count: 0,
+            meeting_join_capsule_enabled: true,
+            eye_care_enabled: false,
+            eye_care_interval_mins: 20,
+            auto_profile_switch_enabled: false,
+            saved_profiles: vec![],
+            saved_layouts: vec![],
+            awake_active: false,
+            awake_remaining_label: String::new(),
+            picker_color_format: 0,
+            shelf_files: vec![],
+            paste_queue: std::collections::VecDeque::new(),
+            diagnostics_report: String::new(),
+            active_profile_name: String::new(),
+            profile_single_screen: String::new(),
+            profile_multi_screen: String::new(),
+            clipboard_ai_assist_enabled: true,
+            worklog_enabled: false,
+            meeting_pre_alert_enabled: true,
+            recent_multi_copy_count: 0,
+            last_rename_undo_available: false,
+            boss_hidden_active: false,
+            app_monitor_rules_enabled: false,
+            mini_media_corner_enabled: false,
+            mic_indicator_enabled: false,
+            timer_corner_enabled: false,
+            spotlight_active: false,
+            ambient_preset: 0,
+            headset_low_battery_alert_enabled: true,
+            transfer_auto_classify_ext: false,
+            transfer_sound_enabled: false,
+            pinned_transfer_peers: vec![],
+            network_drop_alert_enabled: false,
+            latency_report: String::new(),
+            public_ip_report: String::new(),
+            auto_theme_schedule_enabled: false,
+            auto_theme_light_hour: 7,
+            auto_theme_dark_hour: 19,
+            low_battery_saver_enabled: false,
+            custom_pill_badge_path: None,
+            config_undo_count: 0,
+            tw_holiday_capsule_enabled: false,
+            tw_holiday_label: String::new(),
+            power_change_toast_enabled: true,
+            timer_reminder_label: None,
         }
     }
 }
@@ -517,6 +784,7 @@ pub enum Act {
     LoadSettings,
     Claude(Claude),
     /// Ask for a new version now.
+    #[allow(dead_code)]
     LookForUpdate,
     Update,
     ColorPicker,
@@ -1296,7 +1564,7 @@ mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let d = Date::new(2026, 12, 24);
         assert_eq!(st.count(d, 3), 0);
-        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true }];
+        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true, meeting_url: None }];
         for day in [d, d.add(1)] {
             let v = st.agenda(day);
             assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
@@ -1313,7 +1581,7 @@ mod tests {
         st.now = d.at(14 * 60 + 30);
         st.own = vec![own("Later", d.at(16 * 60)), own("Dentist", d.at(15 * 60))];
         assert_eq!(st.pill(), Pill::Next(d.at(15 * 60), "Dentist".into()));
-        st.events = vec![Event { title: "Call".into(), place: String::new(), start: d.at(14 * 60 + 45), end: d.at(15 * 60), all_day: false }];
+        st.events = vec![Event { title: "Call".into(), place: String::new(), start: d.at(14 * 60 + 45), end: d.at(15 * 60), all_day: false, meeting_url: None }];
         assert_eq!(st.pill(), Pill::Next(d.at(14 * 60 + 45), "Call".into()));
         // One without a time is kept at midnight, and does not start then.
         st.now = d.at(23 * 60 + 30);

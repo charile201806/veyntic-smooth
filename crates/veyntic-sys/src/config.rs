@@ -5,6 +5,7 @@
 //! - 若偵測到舊版 `%LOCALAPPDATA%\Nexora\gemini.key` 存在且尚未遷移，自動安全讀取並遷移至 `secrets.bin`（不刪除原檔）
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,40 @@ impl Default for NonOverlayMode {
     fn default() -> Self {
         Self::AutoHideSlideOut
     }
+}
+
+/// 快傳收檔後的自動動作（可選項）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferAutoAction {
+    #[default]
+    None,
+    OpenFolder,
+    CopyPath,
+}
+
+/// 取色器色彩複製格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorFormat {
+    #[default]
+    Hex,
+    Rgb,
+    Hsl,
+    Oklch,
+}
+
+/// 螢幕四角熱區觸發動作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HotCornerAction {
+    #[default]
+    None,
+    Palette,
+    ShowDesktop,
+    Clipboard,
+    Transfer,
+    Ocr,
 }
 
 /// `%LOCALAPPDATA%\VeynticSmooth\ext-settings.json` 頂層設定結構
@@ -86,6 +121,151 @@ pub struct ExtSettings {
     /// 是否啟用真正的液態玻璃（Liquid Glass）外觀材質（預設開啟）
     #[serde(default = "default_true")]
     pub liquid_glass_enabled: bool,
+    // === 以下為 12 項可選項開關型擴充設定（皆附 #[serde(default)] 向下相容） ===
+    /// #1 全域懸浮指令面板（Alt+Space，預設開啟）
+    #[serde(default = "default_true")]
+    pub command_palette_enabled: bool,
+    /// #6 工作列滾輪調音量 / Shift+滾輪切歌（預設開啟）
+    #[serde(default = "default_true")]
+    pub bar_wheel_volume_enabled: bool,
+    /// #6 螢幕四角熱區觸發（預設關閉防誤觸）
+    #[serde(default)]
+    pub hot_corners_enabled: bool,
+    /// #6 四角熱區動作：[左上, 右上, 左下, 右下]
+    #[serde(default = "default_hot_corners")]
+    pub hot_corner_actions: [HotCornerAction; 4],
+    /// #11 取色器預設輸出格式
+    #[serde(default)]
+    pub picker_color_format: ColorFormat,
+    /// #18 手機瀏覽器遠端遙控面板（Web Remote，安全優先預設關閉）
+    #[serde(default)]
+    pub web_remote_enabled: bool,
+    /// #19 檔案總管右鍵「以 Veyntic 快傳」選單（預設關閉，僅寫 HKCU 免管理員）
+    #[serde(default)]
+    pub explorer_context_menu_enabled: bool,
+    /// #20 Web Drop 偏好的本機 RFC1918 網卡 IP
+    #[serde(default)]
+    pub transfer_preferred_ip: Option<String>,
+    /// #21 快傳收檔後自動動作（預設無動作）
+    #[serde(default)]
+    pub transfer_auto_action: TransferAutoAction,
+    /// #22 剪貼簿截圖快傳 WIC 最佳化壓縮 PNG（預設開啟）
+    #[serde(default = "default_true")]
+    pub transfer_compress_clipboard_png: bool,
+    /// #25 剪貼簿機密資料偵測攔截（預設開啟）
+    #[serde(default = "default_true")]
+    pub clipboard_secret_guard_enabled: bool,
+    /// #25 偵測到機密時是否於 60 秒後自動清空系統剪貼簿（預設關閉）
+    #[serde(default)]
+    pub clipboard_secret_auto_clear: bool,
+    /// #25 剪貼簿自訂忽略來源程式名單（例如 keepassxc.exe）
+    #[serde(default)]
+    pub clipboard_ignore_exes: Vec<String>,
+    /// #28 全域快速收件匣筆記路徑（None 時預設文件\Veyntic-Inbox.md）
+    #[serde(default)]
+    pub inbox_note_path: Option<PathBuf>,
+    /// #29 即時字幕雙軌混入麥克風收音（預設關閉，建議耳機使用）
+    #[serde(default)]
+    pub translate_mic_mix_enabled: bool,
+    /// #31 懸浮字幕字級（預設 22，範圍 16..=36）
+    #[serde(default = "default_translate_font_size")]
+    pub translate_font_size: u16,
+    /// #31 懸浮字幕底色透明度（預設 205，範圍 80..=245）
+    #[serde(default = "default_translate_bg_opacity")]
+    pub translate_bg_opacity: u8,
+    /// #31 懸浮字幕是否同時顯示原文（預設開啟）
+    #[serde(default = "default_true")]
+    pub translate_show_original: bool,
+    /// #33 行事曆會議連結偵測與一鍵入會膠囊（預設開啟）
+    #[serde(default = "default_true")]
+    pub meeting_join_capsule_enabled: bool,
+    /// #44 20-20-20 護眼與久坐提醒（預設關閉）
+    #[serde(default)]
+    pub eye_care_enabled: bool,
+    /// #44 護眼提醒間隔（分鐘，預設 20）
+    #[serde(default = "default_eye_care_mins")]
+    pub eye_care_interval_mins: u32,
+    /// #48 依單／多螢幕拓撲自動切換工作列配置檔（預設關閉）
+    #[serde(default)]
+    pub auto_profile_switch_enabled: bool,
+    /// #48 單螢幕對應配置檔名稱
+    #[serde(default)]
+    pub profile_single_screen: String,
+    /// #48 多螢幕對應配置檔名稱
+    #[serde(default)]
+    pub profile_multi_screen: String,
+    // === v3.9.0 新增可選項開關 ===
+    /// #1 剪貼簿一鍵 AI 摘要／翻譯
+    #[serde(default = "default_true")]
+    pub clipboard_ai_assist_enabled: bool,
+    /// #6 工作階段時間軸日誌
+    #[serde(default)]
+    pub worklog_enabled: bool,
+    /// #7 會議前 3 分鐘自動靜音／切換勿擾提示
+    #[serde(default = "default_true")]
+    pub meeting_pre_alert_enabled: bool,
+    /// #16 新開啟特定 App 自動移至指定副螢幕
+    #[serde(default)]
+    pub app_monitor_rules_enabled: bool,
+    /// #16 App 螢幕指派規則：(執行檔小寫, 螢幕索引 0-based)
+    #[serde(default)]
+    pub app_monitor_rules: Vec<(String, usize)>,
+    /// #21 迷你專輯封面懸浮角標
+    #[serde(default)]
+    pub mini_media_corner_enabled: bool,
+    /// #23 麥克風靜音紅點浮窗
+    #[serde(default)]
+    pub mic_indicator_enabled: bool,
+    /// #30 藍牙耳機電量低於 20% 膠囊提醒
+    #[serde(default = "default_true")]
+    pub headset_low_battery_alert_enabled: bool,
+    /// #31 快傳接收檔案依副檔名自動分類子資料夾
+    #[serde(default)]
+    pub transfer_auto_classify_ext: bool,
+    /// #33 LocalSend 常用釘選裝置 fingerprint 清單
+    #[serde(default)]
+    pub pinned_transfer_peers: Vec<String>,
+    /// #33 LocalSend 裝置自訂備註名稱（fingerprint -> alias）
+    #[serde(default)]
+    pub transfer_peer_aliases: BTreeMap<String, String>,
+    /// #34 區網檔案傳輸完成播放系統提示音
+    #[serde(default)]
+    pub transfer_sound_enabled: bool,
+    /// #39 網路斷線與恢復提示膠囊
+    #[serde(default)]
+    pub network_drop_alert_enabled: bool,
+    /// #42 依時間自動切換深淺色主題
+    #[serde(default)]
+    pub auto_theme_schedule_enabled: bool,
+    /// #42 晨光亮色開始小時（0..=23）
+    #[serde(default = "default_light_hour")]
+    pub auto_theme_light_hour: u8,
+    /// #42 夜色深色開始小時（0..=23）
+    #[serde(default = "default_dark_hour")]
+    pub auto_theme_dark_hour: u8,
+    /// #43 低電量（<20% 未插電）自動降動畫省電模式
+    #[serde(default)]
+    pub low_battery_saver_enabled: bool,
+    /// #45 自訂工作列膠囊左側徽章圖示（PNG / ICO）
+    #[serde(default)]
+    pub custom_pill_badge_path: Option<PathBuf>,
+    /// #48 台灣農曆節氣與紀念日倒數膠囊
+    #[serde(default)]
+    pub tw_holiday_capsule_enabled: bool,
+    /// #48 自訂紀念日清單：(名稱, 月, 日)
+    #[serde(default)]
+    pub tw_custom_anniversaries: Vec<(String, u8, u8)>,
+    /// #49 插拔電源自動提示當前智慧省電模式
+    #[serde(default = "default_true")]
+    pub power_change_toast_enabled: bool,
+}
+
+fn default_light_hour() -> u8 {
+    7
+}
+
+fn default_dark_hour() -> u8 {
+    19
 }
 
 fn default_true() -> bool {
@@ -98,6 +278,27 @@ fn default_translate_model() -> String {
 
 fn default_translate_lang() -> String {
     "zh-TW".to_string()
+}
+
+fn default_hot_corners() -> [HotCornerAction; 4] {
+    [
+        HotCornerAction::Palette,
+        HotCornerAction::ShowDesktop,
+        HotCornerAction::Clipboard,
+        HotCornerAction::Transfer,
+    ]
+}
+
+fn default_translate_font_size() -> u16 {
+    22
+}
+
+fn default_translate_bg_opacity() -> u8 {
+    205
+}
+
+fn default_eye_care_mins() -> u32 {
+    20
 }
 
 impl Default for ExtSettings {
@@ -119,6 +320,51 @@ impl Default for ExtSettings {
             music_lyrics_enabled: true,
             show_antigravity_quota: true,
             liquid_glass_enabled: true,
+            command_palette_enabled: true,
+            bar_wheel_volume_enabled: true,
+            hot_corners_enabled: false,
+            hot_corner_actions: default_hot_corners(),
+            picker_color_format: ColorFormat::Hex,
+            web_remote_enabled: false,
+            explorer_context_menu_enabled: false,
+            transfer_preferred_ip: None,
+            transfer_auto_action: TransferAutoAction::None,
+            transfer_compress_clipboard_png: true,
+            clipboard_secret_guard_enabled: true,
+            clipboard_secret_auto_clear: false,
+            clipboard_ignore_exes: Vec::new(),
+            inbox_note_path: None,
+            translate_mic_mix_enabled: false,
+            translate_font_size: default_translate_font_size(),
+            translate_bg_opacity: default_translate_bg_opacity(),
+            translate_show_original: true,
+            meeting_join_capsule_enabled: true,
+            eye_care_enabled: false,
+            eye_care_interval_mins: default_eye_care_mins(),
+            auto_profile_switch_enabled: false,
+            profile_single_screen: String::new(),
+            profile_multi_screen: String::new(),
+            clipboard_ai_assist_enabled: true,
+            worklog_enabled: false,
+            meeting_pre_alert_enabled: true,
+            app_monitor_rules_enabled: false,
+            app_monitor_rules: Vec::new(),
+            mini_media_corner_enabled: false,
+            mic_indicator_enabled: false,
+            headset_low_battery_alert_enabled: true,
+            transfer_auto_classify_ext: false,
+            pinned_transfer_peers: Vec::new(),
+            transfer_peer_aliases: BTreeMap::new(),
+            transfer_sound_enabled: false,
+            network_drop_alert_enabled: false,
+            auto_theme_schedule_enabled: false,
+            auto_theme_light_hour: default_light_hour(),
+            auto_theme_dark_hour: default_dark_hour(),
+            low_battery_saver_enabled: false,
+            custom_pill_badge_path: None,
+            tw_holiday_capsule_enabled: false,
+            tw_custom_anniversaries: Vec::new(),
+            power_change_toast_enabled: true,
         }
     }
 }
@@ -148,12 +394,23 @@ pub fn secrets_path() -> PathBuf {
     ext_data_dir().join("secrets.bin")
 }
 
-/// 取得舊版 v2 Nexora 加密 Gemini 金鑰路徑（`%LOCALAPPDATA%\Nexora\gemini.key`）
+/// 取得舊版 v2 Nexora 加密 Gemini 金鑰路徑（`%LOCALAPPDATA%\Nexora\Data\gemini.key`）
 pub fn legacy_nexora_gemini_key_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("Nexora").join("gemini.key")
+    base.join("Nexora").join("Data").join("gemini.key")
+}
+
+/// 取得所有可能的舊版 Nexora Gemini 金鑰路徑（優先 `Data\gemini.key`，次選根目錄 `gemini.key`）。
+pub fn legacy_nexora_gemini_key_paths() -> Vec<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    vec![
+        base.join("Nexora").join("Data").join("gemini.key"),
+        base.join("Nexora").join("gemini.key"),
+    ]
 }
 
 /// 讀取預設路徑的擴充設定；若檔案不存在或格式異常則回傳預設值。
@@ -204,7 +461,13 @@ pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
         let result = if output.pbData.is_null() || output.cbData == 0 {
             Vec::new()
         } else {
-            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+            let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+            let out = slice.to_vec();
+            // 釋放前主動清零 DPAPI 解密緩衝，避免明文金鑰殘留於堆積記憶體
+            for i in 0..output.cbData as usize {
+                std::ptr::write_volatile(output.pbData.add(i), 0);
+            }
+            out
         };
         if !output.pbData.is_null() {
             let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
@@ -238,7 +501,13 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         let result = if output.pbData.is_null() || output.cbData == 0 {
             Vec::new()
         } else {
-            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+            let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
+            let out = slice.to_vec();
+            // 釋放前主動清零 DPAPI 解密緩衝，避免明文金鑰殘留於堆積記憶體
+            for i in 0..output.cbData as usize {
+                std::ptr::write_volatile(output.pbData.add(i), 0);
+            }
+            out
         };
         if !output.pbData.is_null() {
             let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
@@ -268,9 +537,15 @@ pub fn save_gemini_api_key_at(path: &Path, api_key: &str) -> Result<(), String> 
 
 /// 讀取並解密 Gemini API Key。
 /// 優先讀取 `%LOCALAPPDATA%\VeynticSmooth\secrets.bin`；若不存在，會自動偵測舊版
-/// `%LOCALAPPDATA%\Nexora\gemini.key` 並安全遷移寫入 `secrets.bin`（不刪除原檔）。
+/// `%LOCALAPPDATA%\Nexora\Data\gemini.key`（或舊根目錄 `gemini.key`）並安全遷移寫入 `secrets.bin`（不刪除原檔）。
 pub fn load_gemini_api_key() -> Result<Option<String>, String> {
-    load_gemini_api_key_at(&secrets_path(), &legacy_nexora_gemini_key_path())
+    let target = secrets_path();
+    for legacy in legacy_nexora_gemini_key_paths() {
+        if target.exists() || legacy.exists() {
+            return load_gemini_api_key_at(&target, &legacy);
+        }
+    }
+    Ok(None)
 }
 
 /// 從指定路徑讀取並解密 Gemini API Key，必要時自舊版路徑安全遷移。
@@ -343,18 +618,25 @@ pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("data");
-    let tmp_path = path.with_file_name(format!("{file_name}.{pid}.{nanos}.tmp"));
-    let bak_path = path.with_file_name(format!("{file_name}.{pid}.{nanos}.bak"));
+    let tmp_path = path.with_file_name(format!("{file_name}.{pid}.{nanos}.{seq}.tmp"));
+    let bak_path = path.with_file_name(format!("{file_name}.{pid}.{nanos}.{seq}.bak"));
 
-    {
+    let write_res = (|| -> Result<(), String> {
         use std::io::Write;
         let mut f = fs::File::create(&tmp_path).map_err(|e| format!("建立暫存檔失敗：{e}"))?;
         f.write_all(bytes).map_err(|e| format!("寫入暫存檔失敗：{e}"))?;
         f.sync_all().map_err(|e| format!("同步暫存檔至磁碟失敗：{e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
 
     let mut last_err = String::new();
@@ -475,6 +757,13 @@ mod tests {
         assert_eq!(loaded, custom);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_gemini_key_path_targets_nexora_data_dir() {
+        let p = legacy_nexora_gemini_key_path();
+        let s = p.to_string_lossy().replace('/', "\\");
+        assert!(s.ends_with("Nexora\\Data\\gemini.key"), "got: {s}");
     }
 
     #[test]

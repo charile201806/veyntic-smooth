@@ -3,6 +3,7 @@ pub mod bar;
 pub mod clips;
 pub mod home;
 pub mod menu;
+pub mod palette;
 pub mod quick;
 pub mod settings;
 pub mod start;
@@ -61,6 +62,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Start => tr("Start").into(),
         What::Code => tr("Login code").into(),
         What::Clips => tr("Clipboard").into(),
+        What::Palette => "指令面板".into(),
         What::Shot => tr("Screenshot").into(),
         What::Update => tr("New version").into(),
         What::Quick(_) => tr("Quick settings").into(),
@@ -101,6 +103,7 @@ pub fn topics(w: &What) -> u32 {
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Code => PILL | VIEW,
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
+        What::Palette => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Update => UPDATE | VIEW,
         What::Switcher => VIEW | ICONS | EDIT,
@@ -111,7 +114,7 @@ pub fn topics(w: &What) -> u32 {
         What::Menu(Menu::Keyboard) => VIEW | KEYBOARD,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
-        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
+        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | LIMITS,
     }
 }
 
@@ -176,6 +179,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Start => start::size(st, ctx),
         What::Code => bar::CODE_SIZE,
         What::Clips => clips::size(ctx),
+        What::Palette => palette::size(ctx),
         What::Shot => clips::shot_size(st),
         What::Update => update::size(st, sh, ctx),
         What::Switcher => switcher::size(st, ctx),
@@ -217,6 +221,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Start => start::draw(ui),
         What::Code => bar::code(ui),
         What::Clips => clips::draw(ui),
+        What::Palette => palette::draw(ui),
         What::Shot => clips::shot(ui),
         What::Update => update::draw(ui),
         What::Switcher => switcher::draw(ui),

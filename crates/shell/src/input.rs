@@ -831,6 +831,21 @@ impl App {
                 }
                 return;
             }
+            // #6 工作列滾輪調音量 / Shift+滾輪切換曲目（可選項開關）
+            if self.st.ext.bar_wheel_volume_enabled {
+                let steps = self.turned / 120;
+                if steps != 0 {
+                    self.turned -= steps * 120;
+                    if win::held(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT) {
+                        let _ = veyntic_ext::transfer::execute_remote_action(if steps > 0 { "prev" } else { "next" });
+                    } else {
+                        let cur = self.st.sound.volume;
+                        let next = (cur + steps as f32 * 0.02).clamp(0.0, 1.0);
+                        self.slide_to(&Slide::Volume, next);
+                    }
+                    return;
+                }
+            }
             let steps = self.turned / 60;
             if steps != 0 {
                 self.turned -= steps * 60;
@@ -886,6 +901,7 @@ impl App {
         match self.panel()? {
             What::Start => Some(Field::Search),
             What::Clips => Some(Field::Clips),
+            What::Palette => Some(Field::Palette),
             What::Settings(_) => Some(Field::Find),
             _ => None,
         }
@@ -1316,6 +1332,18 @@ impl App {
             Key::Win => toggle(self, What::Start, true),
             Key::Search => toggle(self, What::Start, false),
             Key::Clips => toggle(self, What::Clips, false),
+            Key::Palette => {
+                if self.st.ext.command_palette_enabled {
+                    toggle(self, What::Palette, false);
+                    if self.panel() == Some(&What::Palette) {
+                        self.st.selected = 0;
+                        self.set_field(Some(Field::Palette));
+                    }
+                }
+            }
+            Key::MicMute => self.handle_ext_act(ExtAct::ToggleMicMute),
+            Key::BossKey => self.handle_ext_act(ExtAct::ToggleBossKey),
+            Key::JumpCursor => self.handle_ext_act(ExtAct::JumpCursorNextMonitor),
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Notifications => {
@@ -1538,6 +1566,21 @@ impl App {
     pub fn dropped(&mut self, h: isize, files: Vec<String>, text: Option<String>) {
         use smooth_core::stash::StashKind;
         self.dragged(h, None);
+        // #8 若主面板停在「工具」分頁，拖入的檔案直接收進檔案暫存架
+        if self.panel() == Some(&What::Home) && self.st.tab == Tab::Tools && !files.is_empty() {
+            let mut added = 0usize;
+            for f in files {
+                if !self.st.ext.shelf_files.iter().any(|x| x.eq_ignore_ascii_case(&f)) {
+                    self.st.ext.shelf_files.push(f);
+                    added += 1;
+                }
+            }
+            if added > 0 {
+                self.say("檔案暫存架", &format!("已暫存 {added} 個檔案"));
+                self.dirty |= topic::VIEW;
+            }
+            return;
+        }
         if !files.is_empty() {
             self.keep(StashKind::Files(files));
         } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {

@@ -118,6 +118,16 @@ impl Seam {
                     );
                 }
             } else {
+                // Non-topmost 視窗傳入具體 topmost HWND 不會恢復 WS_EX_TOPMOST，須先重設 HWND_TOPMOST 再排至 anchor 下方
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
                 let after = if anchor_vis { HWND(anchor as _) } else { HWND_TOPMOST };
                 let _ = SetWindowPos(
                     h,

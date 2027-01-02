@@ -20,7 +20,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetClassNameW, GetMessageW, GetSystemMetrics, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, PeekMessageW,
-    PostThreadMessageW, SetWindowPos, ShowWindow, TranslateMessage, EVENT_OBJECT_NAMECHANGE,
+    PostThreadMessageW, SetWindowPos, TranslateMessage, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, MSG, OBJID_WINDOW, PM_NOREMOVE, SM_CXSCREEN,
     SM_CYSCREEN, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
@@ -76,24 +76,36 @@ pub fn is_native_toast_banner(exe_name: &str, class_name: &str, title: &str) -> 
         || t == "通知"
 }
 
-/// 檢查無標題的 `ShellHost.exe` + `Xaml_WindowedPopupClass` 彈窗是否符合主螢幕右下角 Toast 橫幅幾何特徵：
-/// - 位置須位於主螢幕右下角 480×360 區域內；
-/// - 尺寸須符合 Toast 橫幅範圍（寬 240..=460、高 60..=260），避免誤殺其他系統彈窗。
-pub fn is_shellhost_toast_popup_rect(rect: &RECT, screen_w: i32, screen_h: i32) -> bool {
+/// 依 DPI 縮放比例將實體像素換算為邏輯 DIP，驗證無標題的 `ShellHost.exe` + `Xaml_WindowedPopupClass` 彈窗是否符合右下角 Toast 橫幅特徵。
+pub fn is_shellhost_toast_popup_rect_dpi(
+    rect: &RECT,
+    screen_w: i32,
+    screen_h: i32,
+    dpi: u32,
+) -> bool {
     if screen_w <= 0 || screen_h <= 0 {
         return false;
     }
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
+    let scale = (dpi.max(96) as f64) / 96.0;
+    let w = ((rect.right - rect.left) as f64 / scale).round() as i32;
+    let h = ((rect.bottom - rect.top) as f64 / scale).round() as i32;
     if !(240..=460).contains(&w) || !(60..=260).contains(&h) {
         return false;
     }
-    let region_left = (screen_w - 480).max(0);
-    let region_top = (screen_h - 360).max(0);
+    let margin_x = (480.0 * scale).round() as i32;
+    let margin_y = (360.0 * scale).round() as i32;
+    let edge_tol = (8.0 * scale).round() as i32;
+    let region_left = (screen_w - margin_x).max(0);
+    let region_top = (screen_h - margin_y).max(0);
     rect.left >= region_left
         && rect.top >= region_top
-        && rect.right <= screen_w + 8
-        && rect.bottom <= screen_h + 8
+        && rect.right <= screen_w + edge_tol
+        && rect.bottom <= screen_h + edge_tol
+}
+
+/// 檢查無標題的 `ShellHost.exe` + `Xaml_WindowedPopupClass` 彈窗是否符合主螢幕右下角 Toast 橫幅幾何特徵（96 DPI 相容包裝）。
+pub fn is_shellhost_toast_popup_rect(rect: &RECT, screen_w: i32, screen_h: i32) -> bool {
+    is_shellhost_toast_popup_rect_dpi(rect, screen_w, screen_h, 96)
 }
 
 /// 非破壞性 Windows 原生通知橫幅隱藏控制器
@@ -198,7 +210,7 @@ impl Drop for ToastSuppressor {
     }
 }
 
-/// 解除所有曾隱藏視窗的 `DWMWA_CLOAK` 並將有效原始座標歸位（不強制 `SW_SHOW`，讓下次系統發通知時正常顯示）
+/// 解除所有曾隱藏視窗的 `DWMWA_CLOAK` 並將有效原始座標歸位（重新驗證行程身分、夾緊螢幕範圍並使用非同步 API 防卡死）。
 fn restore_hidden_toasts() {
     let entries: Vec<(isize, RECT)> = match hidden_toasts().lock() {
         Ok(mut map) => map.drain().collect(),
@@ -209,9 +221,22 @@ fn restore_hidden_toasts() {
     }
     unsafe {
         let uncloak: u32 = 0;
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1280);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(720);
         for (raw_hwnd, orig) in entries {
             let hwnd = HWND(raw_hwnd as *mut c_void);
             if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+                continue;
+            }
+            // 重新驗證視窗所屬行程，防止長時間運行後 HWND 重用誤移其他程式視窗
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let Some(exe) = query_process_exe_name(pid) else {
+                continue;
+            };
+            if !exe.eq_ignore_ascii_case("ShellHost.exe")
+                && !exe.eq_ignore_ascii_case("ShellExperienceHost.exe")
+            {
                 continue;
             }
             let _ = DwmSetWindowAttribute(
@@ -221,17 +246,89 @@ fn restore_hidden_toasts() {
                 size_of::<u32>() as u32,
             );
             if orig.left > -10000 && orig.top > -10000 {
+                let x = orig.left.clamp(0, (screen_w - 64).max(0));
+                let y = orig.top.clamp(0, (screen_h - 64).max(0));
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    orig.left,
-                    orig.top,
+                    x,
+                    y,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_ASYNCWINDOWPOS,
                 );
             }
         }
+    }
+    recover_orphaned_cloaked_toasts();
+}
+
+/// 掃描並復原前次異常崩潰／強制結束後殘留在螢幕外或遭 `DWMWA_CLOAK` 隱藏的 Windows 原生通知視窗。
+pub fn recover_orphaned_cloaked_toasts() {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, SWP_ASYNCWINDOWPOS};
+    use windows_core::BOOL;
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        if hwnd.0.is_null() {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return BOOL(1);
+        }
+        if rect.left > -10000 && rect.top > -10000 {
+            return BOOL(1);
+        }
+        let class_name = query_window_class(hwnd);
+        if !class_name.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+            && !class_name.eq_ignore_ascii_case("Xaml_WindowedPopupClass")
+        {
+            return BOOL(1);
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let Some(exe) = query_process_exe_name(pid) else {
+            return BOOL(1);
+        };
+        if !exe.eq_ignore_ascii_case("ShellHost.exe")
+            && !exe.eq_ignore_ascii_case("ShellExperienceHost.exe")
+        {
+            return BOOL(1);
+        }
+        let uncloak: u32 = 0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&uncloak as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1280);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(720);
+        let w = (rect.right - rect.left).max(0);
+        let h = (rect.bottom - rect.top).max(0);
+        let x = (screen_w - w - 16).max(0);
+        let y = (screen_h - h - 64).max(0);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(0));
     }
 }
 
@@ -350,11 +447,12 @@ unsafe extern "system" fn on_object_show(
         && exe_name.eq_ignore_ascii_case("ShellHost.exe")
         && class_name.eq_ignore_ascii_case("Xaml_WindowedPopupClass")
     {
-        // Windows 11 24H2+ 無標題 Xaml_WindowedPopupClass：額外驗證主螢幕右下角 480×360 位置與橫幅尺寸
+        // Windows 11 24H2+ 無標題 Xaml_WindowedPopupClass：依視窗 DPI 換算邏輯 DIP 後驗證右下角橫幅特徵
         if got_rect {
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
             let screen_h = GetSystemMetrics(SM_CYSCREEN);
-            is_shellhost_toast_popup_rect(&orig_rect, screen_w, screen_h)
+            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+            is_shellhost_toast_popup_rect_dpi(&orig_rect, screen_w, screen_h, dpi)
         } else {
             false
         }
@@ -391,7 +489,7 @@ unsafe extern "system" fn on_object_show(
             (&cloak as *const u32).cast::<c_void>(),
             size_of::<u32>() as u32,
         );
-        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(hwnd, SW_HIDE);
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -399,7 +497,11 @@ unsafe extern "system" fn on_object_show(
             -32000,
             0,
             0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW,
+            SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOACTIVATE
+                | SWP_HIDEWINDOW
+                | windows::Win32::UI::WindowsAndMessaging::SWP_ASYNCWINDOWPOS,
         );
     }
 }
@@ -542,5 +644,25 @@ mod tests {
         assert!(!sup.is_enabled());
         sup.stop();
         assert!(!sup.is_enabled());
+    }
+
+    #[test]
+    fn shellhost_toast_popup_supports_high_dpi() {
+        // 2560x1440 @ 150% DPI (144)：364x100 DIP -> 546x150 physical px
+        let toast_150 = RECT {
+            left: 2560 - 546 - 24,
+            top: 1440 - 150 - 90,
+            right: 2560 - 24,
+            bottom: 1440 - 90,
+        };
+        assert!(is_shellhost_toast_popup_rect_dpi(&toast_150, 2560, 1440, 144));
+        // 3840x2160 @ 200% DPI (192)：364x100 DIP -> 728x200 physical px
+        let toast_200 = RECT {
+            left: 3840 - 728 - 32,
+            top: 2160 - 200 - 120,
+            right: 3840 - 32,
+            bottom: 2160 - 120,
+        };
+        assert!(is_shellhost_toast_popup_rect_dpi(&toast_200, 3840, 2160, 192));
     }
 }

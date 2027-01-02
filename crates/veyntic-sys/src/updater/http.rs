@@ -9,9 +9,9 @@ use windows::core::{w, HSTRING};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetOption, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTP, WINHTTP_INTERNET_SCHEME_HTTPS,
-    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
+    WinHttpSetOption, WinHttpSetTimeouts, WinHttpWriteData, URL_COMPONENTS,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_INTERNET_SCHEME_HTTP,
+    WINHTTP_INTERNET_SCHEME_HTTPS, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_REDIRECT_POLICY,
     WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_CONTENT_LENGTH,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
@@ -236,6 +236,106 @@ fn winhttp_download(
             on_chunk(&buf[..read as usize], received, total)?;
         }
         Ok(())
+    }
+}
+
+/// 以 HTTPS POST 傳送 JSON 請求並回傳 UTF-8 回應本文（嚴禁在錯誤訊息中洩漏標頭或金鑰）。
+pub fn post_json(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    max_bytes: usize,
+) -> Result<String, String> {
+    unsafe {
+        let wide: Vec<u16> = url.trim().encode_utf16().collect();
+        if wide.is_empty() {
+            return Err("請求網址不可為空".to_string());
+        }
+        let mut comp = URL_COMPONENTS {
+            dwStructSize: size_of::<URL_COMPONENTS>() as u32,
+            dwHostNameLength: u32::MAX,
+            dwUrlPathLength: u32::MAX,
+            ..Default::default()
+        };
+        WinHttpCrackUrl(&wide, 0, &mut comp).map_err(|_| "請求網址格式無效".to_string())?;
+        if comp.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
+            return Err("POST API 請求僅允許 HTTPS 安全連線".to_string());
+        }
+        let host = HSTRING::from_wide(std::slice::from_raw_parts(
+            comp.lpszHostName.0,
+            comp.dwHostNameLength as usize,
+        ));
+        let after = comp.lpszHostName.0.offset_from(wide.as_ptr()) as usize
+            + comp.dwHostNameLength as usize;
+        let path_wide = build_request_path(&wide[after..]);
+        let path = HSTRING::from_wide(&path_wide);
+
+        let agent = HSTRING::from(concat!("VeynticSmooth/", env!("CARGO_PKG_VERSION")));
+        let session = WinHttpHandle::new(WinHttpOpen(
+            &agent,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            None,
+            None,
+            0,
+        ))?;
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 20_000, 35_000)
+            .map_err(|_| "設定 WinHTTP 逾時失敗".to_string())?;
+        let connect = WinHttpHandle::new(WinHttpConnect(session.0, &host, comp.nPort, 0))?;
+        let req = WinHttpHandle::new(WinHttpOpenRequest(
+            connect.0,
+            w!("POST"),
+            &path,
+            None,
+            None,
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        ))?;
+        let mut hdr_text = String::from("Content-Type: application/json\r\n");
+        for (k, v) in headers {
+            if !k.contains(['\r', '\n']) && !v.contains(['\r', '\n']) {
+                hdr_text.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        let hdr_wide: Vec<u16> = hdr_text.encode_utf16().collect();
+        WinHttpSendRequest(req.0, Some(&hdr_wide), None, 0, body.len() as u32, 0)
+            .map_err(|e| format!("發送 HTTPS 請求失敗（0x{:08X}）", e.code().0 as u32))?;
+        if !body.is_empty() {
+            let mut written = 0u32;
+            WinHttpWriteData(req.0, Some(body.as_ptr().cast::<c_void>()), body.len() as u32, &mut written)
+                .map_err(|e| format!("寫入請求本文失敗（0x{:08X}）", e.code().0 as u32))?;
+        }
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut())
+            .map_err(|e| format!("接收伺服器回應失敗（0x{:08X}）", e.code().0 as u32))?;
+
+        let (mut status, mut status_len) = (0u32, 4u32);
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            None,
+            Some((&mut status as *mut u32).cast::<c_void>()),
+            &mut status_len,
+            std::ptr::null_mut(),
+        )
+        .map_err(|_| "無法讀取 HTTP 狀態碼".to_string())?;
+
+        let mut out = Vec::new();
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let mut read = 0u32;
+            WinHttpReadData(req.0, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32, &mut read)
+                .map_err(|e| format!("讀取回應串流失敗（0x{:08X}）", e.code().0 as u32))?;
+            if read == 0 {
+                break;
+            }
+            if out.len().saturating_add(read as usize) > max_bytes {
+                return Err("API 回應超過大小上限".to_string());
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("API 回應 HTTP {status}"));
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 }
 

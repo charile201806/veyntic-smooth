@@ -35,14 +35,17 @@ const HELP: &str = "smooth [option]
   --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
   --quit        end the running copy
   --restore     bring the Windows taskbar back
+  --send <file> send a file via Veyntic quick transfer
   --install     copy to your programs, with a shortcut
   --uninstall   remove that copy
   --version";
 
 /// How long to wait for Explorer where there is nothing else to do.
 const PATIENCE: Duration = Duration::from_secs(2);
+pub static START_INSTANT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 fn main() {
+    let _ = START_INSTANT.set(Instant::now());
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
@@ -70,6 +73,18 @@ fn main() {
         "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
         "--handover" => update::hand_over(arg(1).parse().unwrap_or(0), arg(2), &args[3.min(args.len())..]),
         "--restore" => taskbar::restore(),
+        "--send" => {
+            if let Some(target) = args.get(1) {
+                let p = veyntic_ext::config::ext_data_dir().join("pending-send.txt");
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&p, target.as_bytes());
+            }
+            if win::call(win::Call::SendFile).is_none() {
+                run(false);
+            }
+        }
         "--quit" => {
             // Come back only when it is gone, so that whatever follows can start a new one.
             if let Some(pid) = win::call(win::Call::Quit) {

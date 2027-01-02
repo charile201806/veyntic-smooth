@@ -10,7 +10,7 @@ use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
-use smooth_core::store::{OwnEvent, Todo};
+use smooth_core::store::OwnEvent;
 use smooth_core::{feeds, quickadd, Rect};
 use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
@@ -243,8 +243,23 @@ impl App {
                 self.forget_pictures(gone);
             }
             Act::TodoDone(i) => {
+                let mut completed_info: Option<(String, Option<smooth_core::store::Todo>)> = None;
                 if let Some(t) = self.st.todos.get_mut(i) {
                     t.done ^= true;
+                    if t.done {
+                        completed_info = Some((t.text.clone(), smooth_core::store::next_repeat_todo(t)));
+                    }
+                }
+                if let Some((title, next_opt)) = completed_info {
+                    if self.st.ext.worklog_enabled {
+                        let _ = veyntic_ext::worklog::append_entry("待辦", &title);
+                    }
+                    if let Some(next) = next_opt {
+                        let exists = self.st.todos.iter().any(|x| x.text == next.text && x.day == next.day);
+                        if !exists {
+                            self.st.todos.push(next);
+                        }
+                    }
                 }
                 self.todos_changed();
             }
@@ -703,7 +718,12 @@ impl App {
                 let day = e.day;
                 match (f, e.minutes) {
                     (Field::Todo, None) => {
-                        self.st.todos.push(Todo { text: e.title, done: false, day });
+                        let parsed = smooth_core::store::parse_todo_input(&self.st.draft(f), day);
+                        if parsed.text.is_empty() {
+                            self.st.todos.push(smooth_core::store::Todo { text: e.title, done: false, day, repeat: smooth_core::store::TodoRepeat::None, subtasks: vec![] });
+                        } else {
+                            self.st.todos.push(parsed);
+                        }
                         self.todos_changed();
                     }
                     (_, m) => {
@@ -771,7 +791,16 @@ impl App {
                 }
             }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
-            Field::GeminiApiKey | Field::GeminiModel | Field::NonOverlayExe | Field::PowerProtectExe | Field::TransferAlias | Field::TransferText => self.submit_ext_field(f),
+            Field::GeminiApiKey
+            | Field::GeminiModel
+            | Field::NonOverlayExe
+            | Field::PowerProtectExe
+            | Field::TransferAlias
+            | Field::TransferText
+            | Field::InboxNote
+            | Field::ClipIgnoreExe
+            | Field::ProfileName
+            | Field::Palette => self.submit_ext_field(f),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -785,6 +814,7 @@ impl App {
                 let name = feeds::github_user(&t).to_string();
                 self.set(|c| c.feeds.github = name)
             }
+            Field::TransferAlias | Field::GeminiModel => self.submit_ext_field(f),
             _ => {}
         }
     }
@@ -794,16 +824,16 @@ impl App {
         self.shown.picker = None;
         self.dirty |= topic::VIEW;
         let Some((c, x, y, taken)) = p else { return };
-        let hex = c.hex();
+        let formatted = crate::pick::format_color(c, self.ext_rt.settings.picker_color_format);
         if taken {
-            self.copy(&hex);
+            self.copy(&formatted);
             // Our own copies do not come by like those of others.
             if self.st.cfg.feeds.clipboard {
-                self.keep(StashKind::Text(hex.clone()));
+                self.keep(StashKind::Text(formatted.clone()));
             }
-            self.say(tr("Copied"), &hex);
+            self.say(tr("Copied"), &formatted);
         } else {
-            self.cursor_tip(hex, x, y);
+            self.cursor_tip(formatted, x, y);
         }
     }
 

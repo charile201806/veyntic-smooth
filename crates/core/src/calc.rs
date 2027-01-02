@@ -214,6 +214,261 @@ impl P {
     }
 }
 
+/// 萬用單位、溫度、面積（坪數）、資料量、時區與常見參考匯率換算。
+/// 回傳 `(顯示文字, 精簡可複製結果)`。
+pub fn convert(src: &str) -> Option<(String, String)> {
+    let raw = src.trim();
+    if raw.is_empty() || raw.len() > 80 {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+
+    // 時區查詢：`time tokyo`、`time ny`、`time london`、`time utc`
+    if let Some(city) = lower.strip_prefix("time ") {
+        let city = city.trim();
+        let (label, offset_min) = parse_zone(city)?;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+        let local_secs = (secs + offset_min as i64 * 60).rem_euclid(86_400);
+        let hh = local_secs / 3600;
+        let mm = (local_secs % 3600) / 60;
+        let sign = if offset_min >= 0 { "+" } else { "-" };
+        let abs_h = offset_min.abs() / 60;
+        let val = format!("{hh:02}:{mm:02}");
+        return Some((format!("{label} 目前 {val} (UTC{sign}{abs_h})"), val));
+    }
+
+    // 時間換算：`14:00 pst to tw` / `09:30 est to tpe`
+    if let Some((lhs, rhs)) = split_conversion(&lower) {
+        if let Some((hh, mm, from_rest)) = parse_hhmm_prefix(lhs.trim()) {
+            let (from_lbl, from_off) = parse_zone(from_rest.trim())?;
+            let (to_lbl, to_off) = parse_zone(rhs.trim())?;
+            let total = hh * 60 + mm - from_off + to_off;
+            let day_shift = if total >= 1440 {
+                " (+1天)"
+            } else if total < 0 {
+                " (-1天)"
+            } else {
+                ""
+            };
+            let norm = total.rem_euclid(1440);
+            let th = norm / 60;
+            let tm = norm % 60;
+            let val = format!("{th:02}:{tm:02}");
+            return Some((format!("{hh:02}:{mm:02} {from_lbl} = {val} {to_lbl}{day_shift}"), val));
+        }
+    }
+
+    // 數值單位／匯率換算：`100 usd to twd`、`30坪 to m2`、`100 c to f`
+    let (lhs, rhs) = split_conversion(&lower)?;
+    let (num, from_unit_raw) = split_num_unit(lhs.trim())?;
+    let to_unit_raw = rhs.trim();
+    if from_unit_raw.is_empty() || to_unit_raw.is_empty() || !num.is_finite() {
+        return None;
+    }
+
+    // 溫度
+    if let (Some(fu), Some(tu)) = (temp_unit(from_unit_raw), temp_unit(to_unit_raw)) {
+        if fu == tu {
+            return None;
+        }
+        let c = match fu {
+            'c' => num,
+            'f' => (num - 32.0) * 5.0 / 9.0,
+            'k' => num - 273.15,
+            _ => return None,
+        };
+        let out = match tu {
+            'c' => c,
+            'f' => c * 9.0 / 5.0 + 32.0,
+            'k' => c + 273.15,
+            _ => return None,
+        };
+        let s = fmt_num(out);
+        let sym = |ch: char| match ch {
+            'c' => "°C",
+            'f' => "°F",
+            _ => "K",
+        };
+        return Some((format!("{s} {}", sym(tu)), s));
+    }
+
+    // 幣別（參考匯率，以 TWD 為基準）
+    if let (Some(fr), Some(tr_rate)) = (currency_to_twd(from_unit_raw), currency_to_twd(to_unit_raw)) {
+        if from_unit_raw == to_unit_raw {
+            return None;
+        }
+        let out = num * fr / tr_rate;
+        let s = fmt_num_2(out);
+        return Some((format!("{s} {}（參考匯率）", to_unit_raw.to_ascii_uppercase()), s));
+    }
+
+    // 線性物理單位（長度／重量／容量／面積含台灣坪／資料量）
+    let (fc, f_factor) = linear_unit(from_unit_raw)?;
+    let (tc, t_factor) = linear_unit(to_unit_raw)?;
+    if fc != tc || from_unit_raw == to_unit_raw {
+        return None;
+    }
+    let out = num * f_factor / t_factor;
+    let s = fmt_num(out);
+    Some((format!("{s} {}", unit_label(to_unit_raw)), s))
+}
+
+fn split_conversion(s: &str) -> Option<(&str, &str)> {
+    if let Some(idx) = s.find(" to ") {
+        return Some((&s[..idx], &s[idx + 4..]));
+    }
+    if let Some(idx) = s.find(" in ") {
+        return Some((&s[..idx], &s[idx + 4..]));
+    }
+    if let Some(idx) = s.find(" -> ") {
+        return Some((&s[..idx], &s[idx + 4..]));
+    }
+    if let Some(idx) = s.find(" 轉 ") {
+        return Some((&s[..idx], &s[idx + " 轉 ".len()..]));
+    }
+    None
+}
+
+fn split_num_unit(s: &str) -> Option<(f64, &str)> {
+    let mut end = 0;
+    for (i, ch) in s.char_indices() {
+        if ch.is_ascii_digit() || ch == '.' || ch == ',' || (i == 0 && (ch == '-' || ch == '+')) {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    let num_str = s[..end].replace(',', "");
+    let num: f64 = num_str.parse().ok()?;
+    let unit = s[end..].trim();
+    Some((num, unit))
+}
+
+fn parse_hhmm_prefix(s: &str) -> Option<(i32, i32, &str)> {
+    let (time_part, rest) = s.split_once(char::is_whitespace)?;
+    let (hs, ms) = time_part.split_once(':')?;
+    let hh: i32 = hs.parse().ok()?;
+    let mm: i32 = ms.parse().ok()?;
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+        return None;
+    }
+    Some((hh, mm, rest))
+}
+
+fn parse_zone(z: &str) -> Option<(&'static str, i32)> {
+    Some(match z {
+        "utc" | "gmt" => ("UTC", 0),
+        "tw" | "tpe" | "taipei" | "cst_tw" | "台灣" | "台北" => ("TPE", 480),
+        "jp" | "jst" | "tokyo" | "東京" => ("JST", 540),
+        "kr" | "kst" | "seoul" | "首爾" => ("KST", 540),
+        "sg" | "sgt" | "hk" | "hkt" => ("SGT/HKT", 480),
+        "pst" | "la" | "sf" => ("PST", -480),
+        "pdt" => ("PDT", -420),
+        "est" | "ny" | "nyc" | "紐約" => ("EST", -300),
+        "edt" => ("EDT", -240),
+        "cst" => ("CST", -360),
+        "lon" | "london" | "bst" | "倫敦" => ("LON", 0),
+        "cet" | "paris" | "berlin" | "eu" => ("CET", 60),
+        "syd" | "sydney" | "aest" => ("SYD", 600),
+        _ => return None,
+    })
+}
+
+fn temp_unit(u: &str) -> Option<char> {
+    match u {
+        "c" | "°c" | "celsius" | "攝氏" => Some('c'),
+        "f" | "°f" | "fahrenheit" | "華氏" => Some('f'),
+        "k" | "kelvin" => Some('k'),
+        _ => None,
+    }
+}
+
+fn currency_to_twd(u: &str) -> Option<f64> {
+    Some(match u {
+        "twd" | "ntd" | "nt" | "台幣" => 1.0,
+        "usd" | "us" | "美金" | "美元" => 32.0,
+        "jpy" | "yen" | "日幣" | "日圓" => 0.21,
+        "eur" | "歐元" => 34.8,
+        "gbp" | "英鎊" => 40.5,
+        "krw" | "韓元" | "韓幣" => 0.0235,
+        "cny" | "rmb" | "人民幣" => 4.42,
+        "hkd" | "港幣" => 4.11,
+        _ => return None,
+    })
+}
+
+/// 回傳 `(維度分類代號, 換算為基準單位的倍率)`。
+fn linear_unit(u: &str) -> Option<(&'static str, f64)> {
+    Some(match u {
+        // 長度（基準 m）
+        "mm" | "毫米" => ("len", 0.001),
+        "cm" | "公分" => ("len", 0.01),
+        "m" | "公尺" => ("len", 1.0),
+        "km" | "公里" => ("len", 1000.0),
+        "in" | "inch" | "inches" | "吋" | "英吋" => ("len", 0.0254),
+        "ft" | "feet" | "foot" | "呎" | "英呎" => ("len", 0.3048),
+        "yd" | "yard" | "碼" => ("len", 0.9144),
+        "mi" | "mile" | "miles" | "英里" => ("len", 1609.344),
+        // 重量（基準 g）
+        "mg" | "毫克" => ("wt", 0.001),
+        "g" | "克" | "公克" => ("wt", 1.0),
+        "kg" | "公斤" => ("wt", 1000.0),
+        "oz" | "盎司" => ("wt", 28.349_523_125),
+        "lb" | "lbs" | "磅" => ("wt", 453.592_37),
+        // 容量（基準 ml）
+        "ml" | "毫升" => ("vol", 1.0),
+        "l" | "liter" | "公升" => ("vol", 1000.0),
+        "floz" => ("vol", 29.573_529_562_5),
+        "gal" | "gallon" | "加侖" => ("vol", 3785.411_784),
+        // 面積（基準 m²）
+        "m2" | "sqm" | "平方公尺" => ("area", 1.0),
+        "ping" | "坪" => ("area", 3.305_785),
+        "sqft" | "ft2" => ("area", 0.092_903_04),
+        // 資料量（基準 Byte）
+        "b" | "byte" | "bytes" => ("data", 1.0),
+        "kb" => ("data", 1_000.0),
+        "mb" => ("data", 1_000_000.0),
+        "gb" => ("data", 1_000_000_000.0),
+        "tb" => ("data", 1_000_000_000_000.0),
+        "kib" => ("data", 1024.0),
+        "mib" => ("data", 1_048_576.0),
+        "gib" => ("data", 1_073_741_824.0),
+        _ => return None,
+    })
+}
+
+fn unit_label(u: &str) -> &str {
+    match u {
+        "m2" | "sqm" => "m²",
+        "ft2" | "sqft" => "ft²",
+        "ping" => "坪",
+        "kb" => "KB",
+        "mb" => "MB",
+        "gb" => "GB",
+        "tb" => "TB",
+        "kib" => "KiB",
+        "mib" => "MiB",
+        "gib" => "GiB",
+        _ => u,
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        return format!("{:.0}", v.round());
+    }
+    let s = format!("{v:.6}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn fmt_num_2(v: f64) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +553,18 @@ mod tests {
         for (s, v) in [("3.141*2", 6.282), ("1.500*2", 3.0), ("1,5*2", 3.0)] {
             assert_eq!(eval(s, true, false), Some(v), "{s} where spaces part thousands");
         }
+    }
+    #[test]
+    fn converts_units_temp_area_data_and_time() {
+        assert_eq!(convert("1 km to m").unwrap().1, "1000");
+        assert_eq!(convert("100 c to f").unwrap().1, "212");
+        assert_eq!(convert("32 f to c").unwrap().1, "0");
+        assert_eq!(convert("10 坪 to m2").unwrap().1, "33.05785");
+        assert_eq!(convert("1 gib to mib").unwrap().1, "1024");
+        assert_eq!(convert("100 usd to twd").unwrap().1, "3200");
+        assert_eq!(convert("14:00 pst to tw").unwrap().1, "06:00");
+        assert!(convert("time tokyo").unwrap().0.contains("JST"));
+        assert_eq!(convert("10 kg to km"), None);
     }
     #[test]
     fn a_result_is_written_like_what_was_typed() {

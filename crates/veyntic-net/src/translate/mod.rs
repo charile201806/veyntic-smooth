@@ -14,7 +14,6 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use audio::run_wasapi_loopback;
 use overlay::SubtitleOverlay;
 pub use protocol::{
     build_setup_json, parse_server_message, sanitize_error_message, ParsedServerMessage,
@@ -44,6 +43,14 @@ pub struct TranslateConfig {
     pub show_overlay: bool,
     /// 上次保存的懸浮字幕視窗座標 `(x, y)`
     pub overlay_position: Option<(i32, i32)>,
+    /// 懸浮字幕譯文字級（範圍 16..=36，預設 22）
+    pub font_size: u16,
+    /// 懸浮字幕底色透明度（範圍 80..=245，預設 205）
+    pub bg_opacity: u8,
+    /// 懸浮字幕是否同時顯示原文（預設 `true`）
+    pub show_original: bool,
+    /// 是否雙軌混入麥克風收音（預設 `false`）
+    pub mic_mix_enabled: bool,
 }
 
 impl Default for TranslateConfig {
@@ -53,8 +60,64 @@ impl Default for TranslateConfig {
             target_language_code: "zh-TW".to_string(),
             show_overlay: true,
             overlay_position: None,
+            font_size: 22,
+            bg_opacity: 205,
+            show_original: true,
+            mic_mix_enabled: false,
         }
     }
+}
+
+/// #29 單筆字幕逐字稿紀錄（供匯出 `.md` / `.srt`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptEntry {
+    pub elapsed_ms: u64,
+    pub original: String,
+    pub translated: String,
+}
+
+fn fmt_srt_time(ms: u64) -> String {
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1000;
+    let rem = ms % 1000;
+    format!("{h:02}:{m:02}:{s:02},{rem:03}")
+}
+
+/// 將字幕紀錄格式化為 Markdown 雙語會議逐字稿。
+pub fn format_transcript_md(entries: &[TranscriptEntry]) -> String {
+    let mut out = String::from("# Veyntic 會議雙語逐字稿\n\n");
+    for e in entries {
+        let secs = e.elapsed_ms / 1000;
+        let mm = secs / 60;
+        let ss = secs % 60;
+        if !e.original.trim().is_empty() {
+            out.push_str(&format!("**[{mm:02}:{ss:02}]** {}\n> {}\n\n", e.original.trim(), e.translated.trim()));
+        } else {
+            out.push_str(&format!("**[{mm:02}:{ss:02}]** {}\n\n", e.translated.trim()));
+        }
+    }
+    out
+}
+
+/// 將字幕紀錄格式化為標準 SRT 字幕檔。
+pub fn format_transcript_srt(entries: &[TranscriptEntry]) -> String {
+    let mut out = String::new();
+    for (i, e) in entries.iter().enumerate() {
+        let start = e.elapsed_ms;
+        let end = entries
+            .get(i + 1)
+            .map(|n| n.elapsed_ms.max(start + 1200).min(start + 8000))
+            .unwrap_or(start + 3500);
+        out.push_str(&format!("{}\n{} --> {}\n", i + 1, fmt_srt_time(start), fmt_srt_time(end)));
+        if !e.original.trim().is_empty() {
+            out.push_str(e.original.trim());
+            out.push('\n');
+        }
+        out.push_str(e.translated.trim());
+        out.push_str("\n\n");
+    }
+    out
 }
 
 /// 供 `ui-shell` 主面板讀取的即時字幕狀態快照
@@ -72,6 +135,8 @@ pub struct SubtitleSnapshot {
 
 struct SharedState {
     running: bool,
+    started_at: std::time::Instant,
+    transcript: Vec<TranscriptEntry>,
     snapshot: SubtitleSnapshot,
     overlay: Option<Arc<SubtitleOverlay>>,
 }
@@ -82,11 +147,22 @@ struct ControllerCallbacks {
 }
 
 impl TranslateCallbacks for ControllerCallbacks {
-    fn on_subtitle(&self, source: &str, translated: &str, _is_final: bool) {
+    fn on_subtitle(&self, source: &str, translated: &str, is_final: bool) {
         let overlay = if let Ok(mut g) = self.state.lock() {
             g.snapshot.source_text = source.to_string();
             g.snapshot.translated_text = translated.to_string();
             g.snapshot.last_error = None;
+            if is_final && (!source.trim().is_empty() || !translated.trim().is_empty()) {
+                let elapsed_ms = g.started_at.elapsed().as_millis() as u64;
+                if g.transcript.len() >= 2000 {
+                    g.transcript.remove(0);
+                }
+                g.transcript.push(TranscriptEntry {
+                    elapsed_ms,
+                    original: source.trim().to_string(),
+                    translated: translated.trim().to_string(),
+                });
+            }
             g.overlay.clone()
         } else {
             None
@@ -162,6 +238,8 @@ impl LiveTranslateController {
             model_id: DEFAULT_MODEL_ID.to_string(),
             state: Arc::new(Mutex::new(SharedState {
                 running: false,
+                started_at: std::time::Instant::now(),
+                transcript: Vec::new(),
                 snapshot: SubtitleSnapshot {
                     target_language_code: "zh-TW".to_string(),
                     ..Default::default()
@@ -206,6 +284,7 @@ impl LiveTranslateController {
             target_language_code: new_lang.to_string(),
             show_overlay: true,
             overlay_position: None,
+            ..Default::default()
         });
         cfg.target_language_code = new_lang.to_string();
         if let Some(pos) = self.snapshot().overlay_position {
@@ -246,10 +325,12 @@ impl LiveTranslateController {
                     ext_cb(x, y);
                 }
             });
-            Some(Arc::new(SubtitleOverlay::start(
+            let ov = Arc::new(SubtitleOverlay::start(
                 config.overlay_position,
                 Some(cb),
-            )))
+            ));
+            ov.update_style(config.font_size, config.bg_opacity, config.show_original);
+            Some(ov)
         } else {
             None
         };
@@ -259,6 +340,8 @@ impl LiveTranslateController {
 
         if let Ok(mut g) = self.state.lock() {
             g.running = true;
+            g.started_at = std::time::Instant::now();
+            g.transcript.clear();
             g.snapshot = SubtitleSnapshot {
                 active: true,
                 edit_position_mode: false,
@@ -279,11 +362,15 @@ impl LiveTranslateController {
         let audio_stop = Arc::clone(&stop_flag);
         let audio_cancel = Arc::clone(&ws_cancel);
         let audio_state = Arc::clone(&self.state);
-        let audio_handle = thread::Builder::new()
+        let mic_mix = config.mic_mix_enabled;
+        let audio_handle = match thread::Builder::new()
             .name("veyntic-wasapi-loopback".to_string())
             .spawn(move || {
-                if let Err(err) = run_wasapi_loopback(Arc::clone(&audio_stop), audio_tx) {
+                let tx_holder = audio_tx;
+                if let Err(err) = audio::run_wasapi_loopback_with_mic(Arc::clone(&audio_stop), tx_holder.clone(), mic_mix) {
                     let safe = sanitize_error_message(&err);
+                    // 先寫入錯誤狀態與停止旗標，最後才釋放 tx_holder，避免 ws_thread 搶先收到 Disconnected 覆蓋錯誤
+                    audio_stop.store(true, Ordering::SeqCst);
                     let overlay = if let Ok(mut g) = audio_state.lock() {
                         g.running = false;
                         g.snapshot.active = false;
@@ -296,11 +383,23 @@ impl LiveTranslateController {
                     if let Some(overlay) = overlay {
                         overlay.update_error(&safe);
                     }
-                    audio_stop.store(true, Ordering::Relaxed);
                     audio_cancel.cancel();
                 }
-            })
-            .map_err(|e| format!("無法建立音訊擷取執行緒：{}", e))?;
+                drop(tx_holder);
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                let overlay = self.state.lock().ok().and_then(|mut g| {
+                    g.running = false;
+                    g.snapshot.active = false;
+                    g.overlay.take()
+                });
+                if let Some(overlay) = overlay {
+                    overlay.close();
+                }
+                return Err(format!("無法建立音訊擷取執行緒：{}", e));
+            }
+        };
 
         let ws_stop = Arc::clone(&stop_flag);
         let ws_cancel_clone = Arc::clone(&ws_cancel);
@@ -312,7 +411,7 @@ impl LiveTranslateController {
             stop_flag: Arc::clone(&stop_flag),
         });
 
-        let ws_handle = thread::Builder::new()
+        let ws_handle = match thread::Builder::new()
             .name("veyntic-gemini-ws".to_string())
             .spawn(move || {
                 run_translate_session_loop_with_cancel(
@@ -324,8 +423,22 @@ impl LiveTranslateController {
                     callbacks,
                     Some(ws_cancel_clone),
                 );
-            })
-            .map_err(|e| format!("無法建立 Gemini Live 串流執行緒：{}", e))?;
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                let _ = audio_handle.join();
+                let overlay = self.state.lock().ok().and_then(|mut g| {
+                    g.running = false;
+                    g.snapshot.active = false;
+                    g.overlay.take()
+                });
+                if let Some(overlay) = overlay {
+                    overlay.close();
+                }
+                return Err(format!("無法建立 Gemini Live 串流執行緒：{}", e));
+            }
+        };
 
         self.stop_flag = Some(stop_flag);
         self.ws_cancel = Some(ws_cancel);
@@ -336,6 +449,14 @@ impl LiveTranslateController {
         self.last_on_position_saved = saved_cb_clone;
         self.running = true;
         Ok(())
+    }
+
+    /// 即時更新懸浮字幕條字級、底色透明度與是否顯示原文（鎖外呼叫防 AB-BA 死鎖）
+    pub fn update_overlay_style(&self, font_size: u16, bg_opacity: u8, show_original: bool) {
+        let overlay = self.state.lock().ok().and_then(|g| g.overlay.clone());
+        if let Some(ov) = overlay {
+            ov.update_style(font_size, bg_opacity, show_original);
+        }
     }
 
     /// 切換懸浮字幕條「調整位置」模式（拖曳定位／恢復滑鼠穿透）
@@ -367,6 +488,36 @@ impl LiveTranslateController {
             .unwrap_or_default()
     }
 
+    /// #29 匯出本次會議字幕逐字稿為 `.md` 或 `.srt` 檔案。
+    pub fn export_transcript(&self, dir: &std::path::Path, as_srt: bool) -> Result<std::path::PathBuf, String> {
+        let entries = self
+            .state
+            .lock()
+            .map(|g| g.transcript.clone())
+            .unwrap_or_default();
+        if entries.is_empty() {
+            return Err("目前尚無可匯出的字幕紀錄".into());
+        }
+        let _ = std::fs::create_dir_all(dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (ext, body) = if as_srt {
+            ("srt", format_transcript_srt(&entries))
+        } else {
+            ("md", format_transcript_md(&entries))
+        };
+        let path = dir.join(format!("Veyntic-Transcript-{ts}.{ext}"));
+        std::fs::write(&path, body).map_err(|e| format!("寫入逐字稿失敗：{e}"))?;
+        Ok(path)
+    }
+
+    /// 取得目前字幕紀錄句數
+    pub fn transcript_count(&self) -> usize {
+        self.state.lock().map(|g| g.transcript.len()).unwrap_or(0)
+    }
+
     /// 立即停止即時字幕，關閉 WebSocket、WASAPI Loopback 與懸浮字幕視窗
     pub fn stop(&mut self) {
         if let Some(flag) = self.stop_flag.take() {
@@ -379,7 +530,23 @@ impl LiveTranslateController {
             let _ = h.join();
         }
         if let Some(h) = self.ws_thread.take() {
-            let _ = h.join();
+            // 若背景正卡在 DNS/TLS connect()，最多等 400ms 即交給背景執行緒收尾 join，絕不凍結 UI 主執行緒
+            let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let done_bg = Arc::clone(&done);
+            let _ = thread::Builder::new()
+                .name("veyntic-ws-reaper".to_string())
+                .spawn(move || {
+                    let _ = h.join();
+                    let (lock, cvar) = &*done_bg;
+                    if let Ok(mut g) = lock.lock() {
+                        *g = true;
+                        cvar.notify_all();
+                    }
+                });
+            let (lock, cvar) = &*done;
+            if let Ok(g) = lock.lock() {
+                let _ = cvar.wait_timeout_while(g, std::time::Duration::from_millis(400), |f| !*f);
+            };
         }
         let overlay = if let Ok(mut g) = self.state.lock() {
             g.running = false;
@@ -402,5 +569,34 @@ impl LiveTranslateController {
 impl Drop for LiveTranslateController {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_transcript_as_md_and_srt() {
+        let entries = vec![
+            TranscriptEntry {
+                elapsed_ms: 1500,
+                original: "Hello everyone".into(),
+                translated: "大家好".into(),
+            },
+            TranscriptEntry {
+                elapsed_ms: 5200,
+                original: "Let's start".into(),
+                translated: "我們開始吧".into(),
+            },
+        ];
+        let md = format_transcript_md(&entries);
+        assert!(md.contains("# Veyntic 會議雙語逐字稿"));
+        assert!(md.contains("**[00:01]** Hello everyone"));
+        assert!(md.contains("> 大家好"));
+
+        let srt = format_transcript_srt(&entries);
+        assert!(srt.contains("00:00:01,500 --> 00:00:05,200"));
+        assert!(srt.contains("我們開始吧"));
     }
 }

@@ -407,6 +407,16 @@ pub fn body(ui: &mut Ui) {
                 let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
                 let s = ui.spot(hit, &t.text, 10.0, Act::TodoDone(i));
                 s.role = Role::Toggle(t.done);
+                if t.repeat != smooth_core::store::TodoRepeat::None {
+                    let rb = r.cut_right(38.0).center(36.0, 20.0);
+                    ui.button(rb, None, t.repeat.label(), Kind::Quiet, Act::Ext(ExtAct::CycleTodoRepeat(i)));
+                }
+                if !t.subtasks.is_empty() {
+                    let done_n = t.subtasks.iter().filter(|x| x.done).count();
+                    let next_idx = t.subtasks.iter().position(|x| !x.done).unwrap_or(0);
+                    let sb = r.cut_right(40.0).center(38.0, 20.0);
+                    ui.button(sb, None, &format!("{done_n}/{}", t.subtasks.len()), Kind::Quiet, Act::Ext(ExtAct::ToggleTodoSubtask(i, next_idx)));
+                }
                 r.cut_left(8.0);
                 let b = r.cut_left(20.0).center(18.0, 18.0);
                 if t.done {
@@ -530,6 +540,12 @@ pub fn day(ui: &mut Ui) {
             ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(*k));
         }
         let w = ui.p.measure(title, 13.0, 400).min(r.w);
+        if st.ext.meeting_join_capsule_enabled {
+            if let Some(url) = st.events.iter().find(|ev| ev.title == *title && ev.end == *end).and_then(|ev| ev.meeting_url.as_ref()) {
+                ui.button(r.cut_right(48.0).center(44.0, 22.0), None, "入會", Kind::Primary, Act::Url(url.clone()));
+                r.cut_right(4.0);
+            }
+        }
         ui.text(title, r, 13.0, 400, if past { c.dim } else { c.text });
         if !place.is_empty() && r.w - w > 60.0 {
             ui.text(place, rect(r.x + w + 10.0, r.y, r.w - w - 18.0, r.h), 12.0, 400, c.faint);

@@ -6,7 +6,7 @@ use crate::Post;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -613,10 +613,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 
 /// Start collecting icons. Programs are asked to send theirs again.
 pub fn start(post: Post<Event>) {
-    if WINDOW.load(Relaxed) != 0 {
+    static STARTING: AtomicBool = AtomicBool::new(false);
+    if WINDOW.load(Relaxed) != 0 || STARTING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
+    struct StartGuard;
+    impl Drop for StartGuard {
+        fn drop(&mut self) {
+            STARTING.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
     crate::util::thread("tray", move || unsafe {
+        let _start_guard = StartGuard;
         let Ok(hi) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
@@ -637,6 +645,7 @@ pub fn start(post: Post<Event>) {
         });
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         WINDOW.store(id(h), Relaxed);
+        drop(_start_guard);
         SetTimer(Some(h), RAISE, 2000, None);
         let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
         SetTimer(Some(h), CALL, CALLS[0] * 1000, None);

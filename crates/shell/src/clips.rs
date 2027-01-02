@@ -91,6 +91,31 @@ impl App {
         if !self.st.cfg.feeds.clipboard {
             return;
         }
+        // #25 剪貼簿機密資料精細防護與自訂忽略來源名單
+        if let Some(owner_exe) = veyntic_ext::secret_guard::clipboard_owner_exe_lower() {
+            if veyntic_ext::secret_guard::is_ignored_clipboard_source(&owner_exe, &self.st.ext.clipboard_ignore_exes) {
+                return;
+            }
+        }
+        if self.st.ext.clipboard_secret_guard_enabled {
+            if let StashKind::Text(ref t) = c.kind {
+                if let Some(kind_name) = veyntic_ext::secret_guard::detect_secret(t) {
+                    self.say("剪貼簿機密保護", &format!("已攔截 {kind_name}（不寫入歷史紀錄）"));
+                    if self.st.ext.clipboard_secret_auto_clear {
+                        let expected = t.clone();
+                        let _ = std::thread::Builder::new().name("veyntic-clip-clear".into()).spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_secs(60));
+                            if let Ok(cur) = veyntic_ext::transfer::read_clipboard_text() {
+                                if cur == expected {
+                                    let _ = smooth_platform::clipboard::write(0, &smooth_platform::clipboard::Clip::Text(String::new()));
+                                }
+                            }
+                        });
+                    }
+                    return;
+                }
+            }
+        }
         let shot = c.picture.is_some_and(|p| p.shot);
         // Its editor copies after every stroke. Only the last version is worth keeping.
         let front = wins::foreground();
@@ -100,6 +125,14 @@ impl App {
                 let gone = self.st.stash.remove(old);
                 self.forget_pictures(gone);
             }
+        }
+        if let StashKind::Text(_) = &c.kind {
+            let now = Instant::now();
+            self.recent_copy_stamps.push_back((now, 1));
+            while self.recent_copy_stamps.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(20)) {
+                self.recent_copy_stamps.pop_front();
+            }
+            self.st.ext.recent_multi_copy_count = self.recent_copy_stamps.len();
         }
         self.keep_as(c.kind, c.picture);
         let Some(id) = self.st.stash.items.first().map(|i| i.id) else { return };

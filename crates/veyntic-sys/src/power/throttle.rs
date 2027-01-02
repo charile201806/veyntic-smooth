@@ -14,8 +14,9 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    GetPriorityClass, GetProcessTimes, OpenProcess, SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    GetPriorityClass, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, SetPriorityClass,
+    BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -156,7 +157,12 @@ pub fn check_process_protection(ctx: &ProcessCheckContext<'_>) -> Option<Protect
     }
     if ctx.user_protected.iter().any(|u| {
         let rule = normalize_exe_name(u);
-        !rule.is_empty() && rule.eq_ignore_ascii_case(&name)
+        if rule.is_empty() {
+            return false;
+        }
+        let stem = name.strip_suffix(".exe").unwrap_or(&name);
+        let rule_stem = rule.strip_suffix(".exe").unwrap_or(&rule);
+        rule.eq_ignore_ascii_case(&name) || rule_stem.eq_ignore_ascii_case(stem)
     }) {
         return Some(ProtectionReason::UserCustomList);
     }
@@ -199,14 +205,16 @@ pub fn sync_background_priorities(undo: &mut UndoStore, user_protected: &[String
             user_protected,
         };
 
-        let still_alive = verify_process_identity(pid, expected_create, &expected_exe);
+        let still_alive = verify_process_identity_by_pid(pid, expected_create, &expected_exe);
         if !still_alive {
             let _ = undo.remove_and_persist(UndoKind::Priority, &rec.target);
             continue;
         }
         if check_process_protection(&ctx).is_some() {
-            let _ = restore_priority_record(&rec);
-            let _ = undo.remove_and_persist(UndoKind::Priority, &rec.target);
+            // 僅在確認還原成功（或行程已不存在）時才移除 Undo 紀錄，避免暫時性失敗遺失追蹤
+            if restore_priority_record(&rec).is_ok() {
+                let _ = undo.remove_and_persist(UndoKind::Priority, &rec.target);
+            }
         }
     }
 
@@ -236,7 +244,7 @@ pub fn sync_background_priorities(undo: &mut UndoStore, user_protected: &[String
         if undo.find(UndoKind::Priority, Some(&target_key)).is_some() {
             continue;
         }
-        let _ = lower_process_priority_with_undo(pid, &target_key, undo);
+        let _ = lower_process_priority_with_undo(pid, create_ticks, &exe_path, &target_key, undo);
     }
 
     undo.records()
@@ -245,7 +253,7 @@ pub fn sync_background_priorities(undo: &mut UndoStore, user_protected: &[String
         .count()
 }
 
-/// 還原單筆程序優先權紀錄（還原前必先核對 PID 啟動時間、執行檔路徑與目前優先權是否仍等於 `new_value`）
+/// 還原單筆程序優先權紀錄（於單一 OpenProcess handle 上精確核對啟動時間與執行檔路徑，採 Fail-Closed）
 pub fn restore_priority_record(rec: &UndoRecord) -> Result<(), String> {
     if rec.kind != UndoKind::Priority {
         return Ok(());
@@ -253,9 +261,6 @@ pub fn restore_priority_record(rec: &UndoRecord) -> Result<(), String> {
     let Some((pid, expected_create, expected_exe)) = parse_priority_target(&rec.target) else {
         return Ok(());
     };
-    if !verify_process_identity(pid, expected_create, &expected_exe) {
-        return Ok(());
-    }
     unsafe {
         let Ok(handle) = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
@@ -264,8 +269,11 @@ pub fn restore_priority_record(rec: &UndoRecord) -> Result<(), String> {
         ) else {
             return Ok(());
         };
-        let current = GetPriorityClass(handle);
-        let set_res = if current == rec.new_value {
+        // 於同一 handle 上 Fail-Closed 驗證 PID 建立時間（精確相等）與映像路徑，根除 PID 重用 TOCTOU
+        let same_identity = query_handle_create_time(handle) == Some(expected_create)
+            && query_handle_image_path(handle)
+                .is_some_and(|p| p.eq_ignore_ascii_case(&expected_exe));
+        let set_res = if same_identity && GetPriorityClass(handle) == rec.new_value {
             SetPriorityClass(
                 handle,
                 windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(rec.old_value),
@@ -281,6 +289,8 @@ pub fn restore_priority_record(rec: &UndoRecord) -> Result<(), String> {
 
 fn lower_process_priority_with_undo(
     pid: u32,
+    expected_create: u64,
+    expected_exe: &str,
     target_key: &str,
     undo: &mut UndoStore,
 ) -> Result<(), String> {
@@ -291,6 +301,15 @@ fn lower_process_priority_with_undo(
             pid,
         )
         .map_err(|_| "無法開啟程序權限".to_string())?;
+
+        // 於同一 handle 上再次確認身分，徹底消除列舉與降權之間的 PID 重用 TOCTOU
+        let same_identity = query_handle_create_time(handle) == Some(expected_create)
+            && query_handle_image_path(handle)
+                .is_some_and(|p| p.eq_ignore_ascii_case(expected_exe));
+        if !same_identity {
+            let _ = CloseHandle(handle);
+            return Ok(());
+        }
 
         let current = GetPriorityClass(handle);
         // 僅對標準 NORMAL_PRIORITY_CLASS 進行溫和降權，絕不碰高優先權或已低於標準的程序
@@ -340,34 +359,50 @@ fn parse_priority_target(target: &str) -> Option<(u32, u64, String)> {
     Some((pid, create, exe))
 }
 
-fn verify_process_identity(pid: u32, expected_create: u64, expected_exe: &str) -> bool {
-    let Some(actual_create) = query_process_create_time(pid) else {
-        return false;
-    };
-    // 允許 2 秒內誤差（20_000_000 個 100ns ticks）
-    if actual_create.abs_diff(expected_create) > 20_000_000 {
-        return false;
-    }
-    if let Some(actual_exe) = query_process_image_path(pid) {
-        if !actual_exe.eq_ignore_ascii_case(expected_exe) {
+unsafe fn query_handle_create_time(handle: windows::Win32::Foundation::HANDLE) -> Option<u64> {
+    let (mut creation, mut exit, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+        .ok()
+        .map(|_| ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+}
+
+unsafe fn query_handle_image_path(handle: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    QueryFullProcessImageNameW(
+        handle,
+        windows::Win32::System::Threading::PROCESS_NAME_WIN32,
+        windows::core::PWSTR(buf.as_mut_ptr()),
+        &mut len,
+    )
+    .ok()?;
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+fn verify_process_identity_by_pid(pid: u32, expected_create: u64, expected_exe: &str) -> bool {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
-        }
+        };
+        let same = query_handle_create_time(handle) == Some(expected_create)
+            && query_handle_image_path(handle)
+                .is_some_and(|p| p.eq_ignore_ascii_case(expected_exe));
+        let _ = CloseHandle(handle);
+        same
     }
-    true
 }
 
 fn query_process_create_time(pid: u32) -> Option<u64> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let (mut creation, mut exit, mut kernel, mut user) = (
-            FILETIME::default(),
-            FILETIME::default(),
-            FILETIME::default(),
-            FILETIME::default(),
-        );
-        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let res = query_handle_create_time(handle);
         let _ = CloseHandle(handle);
-        ok.then(|| ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+        res
     }
 }
 
@@ -476,7 +511,7 @@ mod tests {
             check_process_protection(&make_ctx(307, 200, "obs64.exe", "D:\\OBS\\obs64.exe")),
             Some(ProtectionReason::HeavyWorkloadTool)
         );
-        // 使用者自訂保護名單
+        // 使用者自訂保護名單（含省略 .exe 後綴）
         assert_eq!(
             check_process_protection(&make_ctx(
                 308,
@@ -484,6 +519,13 @@ mod tests {
                 "MY-CUSTOM-TOOL.EXE",
                 "D:\\Tool\\my-custom-tool.exe"
             )),
+            Some(ProtectionReason::UserCustomList)
+        );
+        let mut ctx_stem = make_ctx(309, 200, "spotify.exe", "D:\\App\\spotify.exe");
+        let custom_stem = vec!["spotify".to_string()];
+        ctx_stem.user_protected = &custom_stem;
+        assert_eq!(
+            check_process_protection(&ctx_stem),
             Some(ProtectionReason::UserCustomList)
         );
         // 一般背景非關鍵程式可安全降權

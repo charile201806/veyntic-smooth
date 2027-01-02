@@ -21,7 +21,7 @@ pub struct ParsedServerMessage {
     pub turn_complete: bool,
     pub interrupted: bool,
     pub resumption_handle: Option<String>,
-    pub resumable: bool,
+    pub resumable: Option<bool>,
     pub go_away: bool,
     pub go_away_time_left: Option<String>,
     pub error_message: Option<String>,
@@ -183,10 +183,12 @@ pub fn parse_server_message(json_text: &str) -> ParsedServerMessage {
         .get("sessionResumptionUpdate")
         .and_then(|v| v.as_object())
     {
-        parsed.resumable = resumption
-            .get("resumable")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        parsed.resumable = Some(
+            resumption
+                .get("resumable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        );
         parsed.resumption_handle = resumption
             .get("newHandle")
             .and_then(|v| v.as_str())
@@ -497,7 +499,7 @@ mod tests {
         assert_eq!(parsed.input_transcript.as_deref(), Some("Hello world"));
         assert_eq!(parsed.output_transcript.as_deref(), Some("你好世界"));
         assert!(parsed.turn_complete);
-        assert!(parsed.resumable);
+        assert_eq!(parsed.resumable, Some(true));
         assert_eq!(parsed.resumption_handle.as_deref(), Some("tok_999"));
         assert!(parsed.go_away);
         assert_eq!(parsed.go_away_time_left.as_deref(), Some("30s"));

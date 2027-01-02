@@ -1035,4 +1035,80 @@ mod tests {
             assert_eq!(timer(s).unwrap_or(0), v, "{s}");
         }
     }
+
+    #[test]
+    fn parses_natural_language_quick_reminders() {
+        let r1 = parse_quick_reminder("10m 關火").unwrap();
+        assert_eq!((r1.secs, r1.label.as_str()), (600, "關火"));
+        let r2 = parse_quick_reminder("提醒 15分 開會").unwrap();
+        assert_eq!((r2.secs, r2.label.as_str()), (900, "開會"));
+        let r3 = parse_quick_reminder("1.5h 喝水休息").unwrap();
+        assert_eq!((r3.secs, r3.label.as_str()), (5400, "喝水休息"));
+        let r4 = parse_quick_reminder("30秒 泡茶").unwrap();
+        assert_eq!((r4.secs, r4.label.as_str()), (30, "泡茶"));
+        assert!(parse_quick_reminder("2s 太短").is_none());
+        assert!(parse_quick_reminder("hello world").is_none());
+        assert!(parse_quick_reminder("99h 超出上限").is_none());
+    }
+}
+
+/// #4 指令面板自然語言定時提醒（例：`10m 關火`、`15分 開會`、`1.5h 休息`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickReminder {
+    pub secs: u64,
+    pub label: String,
+}
+
+/// 解析「時間＋提醒內容」自然語言定時提醒（有效範圍 5 秒～24 小時）。
+pub fn parse_quick_reminder(input: &str) -> Option<QuickReminder> {
+    let mut s = input.trim();
+    for prefix in ["提醒 ", "提醒我 ", "remind ", "in "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
+    }
+    let num_end = s
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_digit() || *c == '.')
+        .map(|(i, c)| i + c.len_utf8())
+        .last()?;
+    let val: f64 = s[..num_end].parse().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let after_num = s[num_end..].trim_start();
+    let unit_table = [
+        ("分鐘", 60.0),
+        ("小時", 3600.0),
+        ("sec", 1.0),
+        ("min", 60.0),
+        ("hrs", 3600.0),
+        ("hr", 3600.0),
+        ("秒", 1.0),
+        ("分", 60.0),
+        ("時", 3600.0),
+        ("s", 1.0),
+        ("m", 60.0),
+        ("h", 3600.0),
+    ];
+    let lower_after = after_num.to_ascii_lowercase();
+    let (unit_len, mult) = unit_table
+        .iter()
+        .find(|(u, _)| lower_after.starts_with(u))
+        .map(|(u, m)| (u.len(), *m))?;
+    if !after_num.is_char_boundary(unit_len) {
+        return None;
+    }
+    let rest = after_num[unit_len..].trim_start();
+    // 防止誤匹配英文單字開頭（例如 "5minions"）
+    if !after_num[unit_len..].is_empty() && !after_num[unit_len..].starts_with(char::is_whitespace) && after_num[unit_len..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let secs = (val * mult).round() as u64;
+    if !(5..=86_400).contains(&secs) {
+        return None;
+    }
+    let label = if rest.is_empty() { "定時提醒".to_string() } else { rest.to_string() };
+    Some(QuickReminder { secs, label })
 }

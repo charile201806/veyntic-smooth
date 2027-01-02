@@ -30,19 +30,29 @@ pub fn height(st: &State) -> f32 {
     if e.pending_incoming.is_some() {
         c1 += 44.0;
     }
+    if !e.transfer_history.is_empty() {
+        c1 += 24.0 + e.transfer_history.len().min(3) as f32 * 18.0;
+    }
     h += c1 + CARD_GAP;
 
     // 2. 智慧省電卡
     h += 118.0 + CARD_GAP;
 
-    // 3. 即時字幕卡
-    let mut c3 = 116.0;
+    // 3. 即時字幕卡（含匯出 .md / .srt 按鈕列）
+    let mut c3 = 142.0;
     if e.translate_key_open {
         c3 += 42.0;
     }
     h += c3 + CARD_GAP;
 
-    // 4. 版本更新列
+    // 4. 桌面效率快捷工具卡（含 v3.9.0 聚光燈／畫筆／白噪音／OCR表格／壓縮／九宮格／Boss Key）
+    h += 188.0 + CARD_GAP;
+
+    // 5. 檔案暫存架（#8，有檔案時動態增高）
+    let shelf_rows = e.shelf_files.len().min(4) as f32;
+    h += (58.0 + shelf_rows * 24.0) + CARD_GAP;
+
+    // 6. 版本更新列
     h += 52.0 + 4.0;
     h
 }
@@ -55,6 +65,10 @@ pub fn draw(ui: &mut Ui) {
     draw_power_card(ui, &mut a);
     a.cut_top(CARD_GAP);
     draw_translate_card(ui, &mut a);
+    a.cut_top(CARD_GAP);
+    draw_desktop_tools_card(ui, &mut a);
+    a.cut_top(CARD_GAP);
+    draw_shelf_card(ui, &mut a);
     a.cut_top(CARD_GAP);
     draw_update_card(ui, &mut a);
 }
@@ -70,7 +84,8 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
         + if e.staged_transfer.is_some() { 40.0 } else { 0.0 }
         + if show_qr { 176.0 } else { 0.0 }
         + if show_peers { 10.0 + peer_rows as f32 * 34.0 } else { 0.0 }
-        + if e.pending_incoming.is_some() { 44.0 } else { 0.0 };
+        + if e.pending_incoming.is_some() { 44.0 } else { 0.0 }
+        + if !e.transfer_history.is_empty() { 24.0 + e.transfer_history.len().min(3) as f32 * 18.0 } else { 0.0 };
 
     let card = a.cut_top(card_h);
     ui.card(card);
@@ -117,15 +132,29 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
 
     // 第三列：LocalSend 區網裝置
     let mut row2 = r.cut_top(26.0);
-    let peer_btn = if e.transfer_peers_open { "收起裝置" } else { "選擇裝置" };
+    ui.button(row2.cut_right(62.0), None, "換網卡", Kind::Normal, Act::Ext(ExtAct::CycleTransferIp));
+    row2.cut_right(5.0);
+    let peer_btn = if e.transfer_running && e.transfer_peers_open { "收起裝置" } else { "選擇裝置" };
     ui.button(
         row2.cut_right(74.0),
         None,
         peer_btn,
-        if e.transfer_peers_open { Kind::Primary } else { Kind::Normal },
+        if e.transfer_running && e.transfer_peers_open { Kind::Primary } else { Kind::Normal },
         Act::Ext(ExtAct::ToggleTransferPeers),
     );
     row2.cut_right(6.0);
+    if e.transfer_running && e.transfer_peers.len() > 4 {
+        let pages = (e.transfer_peers.len() + 3) / 4;
+        let cur_page = e.transfer_peers_page % pages;
+        ui.button(
+            row2.cut_right(72.0),
+            None,
+            &format!("換頁 {}/{}", cur_page + 1, pages),
+            Kind::Normal,
+            Act::Ext(ExtAct::NextTransferPeersPage),
+        );
+        row2.cut_right(6.0);
+    }
     let peer_info = if e.transfer_running {
         format!("LocalSend（{}）· {} 台在線", e.transfer_alias, e.transfer_peers.len())
     } else {
@@ -180,7 +209,7 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
                 }
             }
             StagedTransferUi::ClipboardImage { label, .. } => format!("待傳送截圖：{label}"),
-            StagedTransferUi::Text(txt) => {
+            StagedTransferUi::Text { text: txt, .. } => {
                 let single = txt.replace(['\r', '\n'], " ");
                 let short: String = single.chars().take(28).collect();
                 if single.chars().count() > 28 {
@@ -221,7 +250,9 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
             ui.center(msg, empty_row, 11.2, 400, c.faint);
         } else {
             let has_staged = e.staged_transfer.is_some();
-            for peer in e.transfer_peers.iter().take(4) {
+            let pages = (e.transfer_peers.len() + 3) / 4;
+            let start_idx = (e.transfer_peers_page % pages) * 4;
+            for peer in e.transfer_peers.iter().skip(start_idx).take(4) {
                 let pr = r.cut_top(32.0).inset(0.0, 2.0);
                 ui.p.fill(pr, 9.0, c.well);
                 let mut inner = pr.inset(8.0, 0.0);
@@ -252,6 +283,15 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
                     );
                     inner.cut_right(6.0);
                 }
+                let pinned = e.pinned_transfer_peers.iter().any(|x| x == &peer.id);
+                ui.button(
+                    inner.cut_left(24.0).center(22.0, 22.0),
+                    None,
+                    if pinned { "★" } else { "☆" },
+                    if pinned { Kind::Primary } else { Kind::Quiet },
+                    Act::Ext(ExtAct::TogglePinPeer(peer.id.clone())),
+                );
+                inner.cut_left(4.0);
                 let label = format!("{} ({})", peer.alias, peer.ip);
                 ui.text(&label, inner, 12.0, 400, c.text);
                 r.cut_top(2.0);
@@ -270,6 +310,17 @@ fn draw_transfer_card(ui: &mut Ui, a: &mut Rect) {
         ui.button(inner.cut_right(46.0), None, "接收", Kind::Primary, Act::Ext(ExtAct::AcceptIncoming(inc.session_id.clone())));
         inner.cut_right(6.0);
         ui.text(&format!("來自 {}：{}", inc.sender, inc.summary), inner, 11.5, 600, c.text);
+    }
+
+    // 最近傳輸歷史（#33/#34）＋ 清除按鈕
+    if !e.transfer_history.is_empty() {
+        r.cut_top(6.0);
+        let mut hrow = r.cut_top(18.0);
+        ui.button(hrow.cut_right(48.0), None, "清除", Kind::Quiet, Act::Ext(ExtAct::ClearTransferHistory));
+        ui.text("最近傳輸紀錄", hrow, 11.0, 600, c.faint);
+        for (ts, dir, label, target) in e.transfer_history.iter().take(3) {
+            ui.text(&format!("[{ts}] {dir} {label} ({target})"), r.cut_top(18.0), 10.5, 400, c.dim);
+        }
     }
 }
 
@@ -355,7 +406,7 @@ fn draw_power_card(ui: &mut Ui, a: &mut Rect) {
 fn draw_translate_card(ui: &mut Ui, a: &mut Rect) {
     let (st, c) = (ui.st, ui.c);
     let e = &st.ext;
-    let card_h = 116.0 + if e.translate_key_open { 42.0 } else { 0.0 };
+    let card_h = 142.0 + if e.translate_key_open { 42.0 } else { 0.0 };
     let card = a.cut_top(card_h);
     ui.card(card);
     let mut r = card.inset(PAD, 8.0);
@@ -426,6 +477,120 @@ fn draw_translate_card(ui: &mut Ui, a: &mut Rect) {
         ui.button(kr.cut_right(52.0), None, "儲存", Kind::Primary, Act::Submit(Field::GeminiApiKey));
         kr.cut_right(6.0);
         ui.field(kr, Field::GeminiApiKey, "貼上 Gemini API Key（按 Enter 加密儲存）", Some(g::KEY), 12.5);
+    }
+    // #29 匯出雙語逐字稿（.md / .srt）
+    r.cut_top(4.0);
+    let exp_row = r.cut_top(22.0);
+    let ec = exp_row.columns(2, 5.0);
+    ui.button(ec[0], None, "匯出 .md", Kind::Normal, Act::Ext(ExtAct::ExportTranscript(false)));
+    ui.button(ec[1], None, "匯出 .srt", Kind::Normal, Act::Ext(ExtAct::ExportTranscript(true)));
+}
+
+fn draw_desktop_tools_card(ui: &mut Ui, a: &mut Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let e = &st.ext;
+    let card = a.cut_top(188.0);
+    ui.card(card);
+    let mut r = card.inset(PAD, 8.0);
+    let mut top = r.cut_top(24.0);
+    ui.button(top.cut_right(72.0), None, "指令面板", Kind::Normal, Act::Ext(ExtAct::OpenPalette));
+    top.cut_right(4.0);
+    let awake_lbl = if e.awake_active { "喚醒中" } else { "防休眠" };
+    ui.button(
+        top.cut_right(60.0),
+        None,
+        awake_lbl,
+        if e.awake_active { Kind::Primary } else { Kind::Normal },
+        Act::Ext(ExtAct::ToggleAwake(None)),
+    );
+    ui.text("桌面效率工具箱", top, 13.0, 600, c.text);
+    r.cut_top(6.0);
+
+    let row1 = r.cut_top(26.0);
+    let cols1 = row1.columns(4, 5.0);
+    ui.button(cols1[0], None, "釘選截圖", Kind::Normal, Act::Ext(ExtAct::ScreenPinCapture));
+    ui.button(cols1[1], None, "離線OCR", Kind::Normal, Act::Ext(ExtAct::ScreenOcrCapture));
+    ui.button(cols1[2], None, "像素尺", Kind::Normal, Act::Ext(ExtAct::OpenPixelRuler));
+    ui.button(cols1[3], None, "便利貼", Kind::Normal, Act::Ext(ExtAct::NewStickyNote));
+    r.cut_top(5.0);
+
+    let row2 = r.cut_top(26.0);
+    let cols2 = row2.columns(4, 5.0);
+    ui.button(cols2[0], None, "左半", Kind::Normal, Act::Ext(ExtAct::SnapFrontWindow(0)));
+    ui.button(cols2[1], None, "右半", Kind::Normal, Act::Ext(ExtAct::SnapFrontWindow(1)));
+    ui.button(cols2[2], None, "置頂", Kind::Normal, Act::Ext(ExtAct::ToggleFrontTopmost));
+    ui.button(cols2[3], None, "透明", Kind::Normal, Act::Ext(ExtAct::CycleFrontOpacity));
+    r.cut_top(5.0);
+
+    let row3 = r.cut_top(26.0);
+    let cols3 = row3.columns(4, 5.0);
+    let boss_lbl = if e.boss_hidden_active { "還原視窗" } else { "BossKey" };
+    ui.button(cols3[0], None, boss_lbl, if e.boss_hidden_active { Kind::Primary } else { Kind::Normal }, Act::Ext(ExtAct::ToggleBossKey));
+    ui.button(cols3[1], None, "復原分屏", Kind::Normal, Act::Ext(ExtAct::UndoSnap));
+    ui.button(cols3[2], None, "甩下螢幕", Kind::Normal, Act::Ext(ExtAct::ThrowFrontMonitor(1)));
+    ui.button(cols3[3], None, "切音訊源", Kind::Normal, Act::Ext(ExtAct::CycleAudioOutput));
+    r.cut_top(5.0);
+
+    let row4 = r.cut_top(26.0);
+    let cols4 = row4.columns(4, 5.0);
+    ui.button(cols4[0], None, "聚光燈", if e.spotlight_active { Kind::Primary } else { Kind::Normal }, Act::Ext(ExtAct::ToggleSpotlight));
+    ui.button(cols4[1], None, "螢幕畫筆", Kind::Normal, Act::Ext(ExtAct::StartScreenAnnotate));
+    let amb_lbl = match e.ambient_preset { 1 => "粉紅噪", 2 => "深棕噪", 3 => "雨聲", _ => "白噪音" };
+    ui.button(cols4[2], None, amb_lbl, if e.ambient_preset > 0 { Kind::Primary } else { Kind::Normal }, Act::Ext(ExtAct::CycleAmbientSound));
+    ui.button(cols4[3], None, "倒數角標", if e.timer_corner_enabled { Kind::Primary } else { Kind::Normal }, Act::Ext(ExtAct::ToggleTimerCorner));
+    r.cut_top(5.0);
+
+    let row5 = r.cut_top(24.0);
+    let cols5 = row5.columns(4, 5.0);
+    ui.button(cols5[0], None, "OCR表格", Kind::Normal, Act::Ext(ExtAct::ScreenOcrTableCapture(false)));
+    ui.button(cols5[1], None, "壓500KB", Kind::Normal, Act::Ext(ExtAct::QuickImageCompressKb(500)));
+    ui.button(cols5[2], None, "九宮格", Kind::Normal, Act::Ext(ExtAct::QuickImageGrid3x3));
+    if let Some(first_layout) = e.saved_layouts.first() {
+        ui.button(cols5[3], None, "還原佈局", Kind::Normal, Act::Ext(ExtAct::RestoreLayout(first_layout.clone())));
+    } else {
+        ui.button(cols5[3], None, "檔案雜湊", Kind::Normal, Act::Ext(ExtAct::ComputeFileHash));
+    }
+}
+
+fn draw_shelf_card(ui: &mut Ui, a: &mut Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let e = &st.ext;
+    let shown = e.shelf_files.len().min(4);
+    let card_h = 58.0 + shown as f32 * 24.0;
+    let card = a.cut_top(card_h);
+    ui.card(card);
+    let mut r = card.inset(PAD, 8.0);
+    let mut top = r.cut_top(24.0);
+    ui.button(top.cut_right(44.0), None, "清空", Kind::Normal, Act::Ext(ExtAct::ShelfClear));
+    top.cut_right(3.0);
+    ui.button(top.cut_right(44.0), None, "全傳", Kind::Primary, Act::Ext(ExtAct::ShelfSendAllToTransfer));
+    top.cut_right(3.0);
+    if e.last_rename_undo_available {
+        ui.button(top.cut_right(44.0), None, "撤銷", Kind::Normal, Act::Ext(ExtAct::ShelfUndoRename));
+    } else {
+        ui.button(top.cut_right(44.0), None, "改名", Kind::Normal, Act::Ext(ExtAct::ShelfBatchRenamePrefix));
+    }
+    top.cut_right(3.0);
+    ui.button(top.cut_right(44.0), None, "加入", Kind::Normal, Act::Ext(ExtAct::ShelfAddPick));
+    top.cut_right(3.0);
+    ui.button(top.cut_right(44.0), None, "拖出", Kind::Normal, Act::Ext(ExtAct::ShelfDragOut));
+    ui.text(&format!("暫存架({})", e.shelf_files.len()), top, 12.0, 600, c.text);
+    r.cut_top(4.0);
+
+    if e.shelf_files.is_empty() {
+        ui.text("可拖入檔案至此暫存，或點「加入」選取", r.cut_top(18.0), 11.0, 400, c.faint);
+    } else {
+        for (i, path) in e.shelf_files.iter().take(4).enumerate() {
+            let mut row = r.cut_top(22.0);
+            ui.button(row.cut_right(38.0), None, "移除", Kind::Normal, Act::Ext(ExtAct::ShelfRemove(i)));
+            row.cut_right(4.0);
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path.as_str());
+            ui.text(name, row, 11.0, 400, c.dim);
+            r.cut_top(2.0);
+        }
     }
 }
 

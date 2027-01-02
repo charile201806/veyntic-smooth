@@ -70,8 +70,11 @@ pub fn migrate_autostart() {
             if !startup_disabled(APP) {
                 let recorded = unquote_reg_path(&existing);
                 // 若原本指向已搬移／不存在的舊路徑，或同資料夾從 smooth.exe 升級為 Veyntic.exe，自動修正
-                let same_dir = recorded.parent() == cur.parent();
-                if !recorded.is_file() || (same_dir && recorded != cur) {
+                let same_dir = match (recorded.parent(), cur.parent()) {
+                    (Some(a), Some(b)) => same_path(a, b),
+                    _ => false,
+                };
+                if !recorded.is_file() || (same_dir && !same_path(&recorded, &cur)) {
                     let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &cur_cmd);
                 }
             }
@@ -84,12 +87,18 @@ pub fn migrate_autostart() {
         None => {
             if has_legacy.is_some() && !startup_disabled(LEGACY_APP) {
                 util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
-                let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &cur_cmd);
-                util::reg_delete(HKEY_CURRENT_USER, RUN, LEGACY_APP);
-                util::reg_delete(HKEY_CURRENT_USER, APPROVED, LEGACY_APP);
+                if util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &cur_cmd).is_ok() {
+                    util::reg_delete(HKEY_CURRENT_USER, RUN, LEGACY_APP);
+                    util::reg_delete(HKEY_CURRENT_USER, APPROVED, LEGACY_APP);
+                }
             }
         }
     }
+}
+
+/// Windows 大小寫無關路徑比對輔助函式。
+fn same_path(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 pub fn autostart() -> bool {
@@ -138,7 +147,7 @@ fn stop(file: &Path) -> Done {
 /// Whether this is the installed copy, and not one that runs from where it was downloaded to.
 pub fn installed() -> bool {
     let cur = exe();
-    cur == home().join("Veyntic.exe") || cur == legacy_home().join("smooth.exe")
+    same_path(&cur, &home().join("Veyntic.exe")) || same_path(&cur, &legacy_home().join("smooth.exe"))
 }
 /// Install from inside the running program. A second process does it, as this one has to leave for the installed copy.
 pub fn begin() -> Done {
@@ -149,7 +158,8 @@ pub fn install() -> Done {
     // Shortcuts are written by a COM object.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let (from, to) = (exe(), home().join("Veyntic.exe"));
-    if from != to {
+    let different = !same_path(&from, &to);
+    if different {
         stop(&to)?;
         std::fs::create_dir_all(home()).map_err(wrong)?;
         std::fs::copy(&from, &to).map_err(wrong)?;
@@ -179,7 +189,7 @@ pub fn install() -> Done {
     for (k, v) in [("EstimatedSize", size), ("NoModify", 1), ("NoRepair", 1)] {
         util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, k, v)?;
     }
-    if from != to {
+    if different {
         // From now on Windows starts the installed copy, not the downloaded one.
         if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
             util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
@@ -192,9 +202,9 @@ pub fn install() -> Done {
 /// After an update: *Installed apps* in Windows should show the version that is there now.
 pub fn refresh() {
     let cur = exe();
-    let (to, reg_key) = if cur == home().join("Veyntic.exe") {
+    let (to, reg_key) = if same_path(&cur, &home().join("Veyntic.exe")) {
         (home().join("Veyntic.exe"), REMOVE)
-    } else if cur == legacy_home().join("smooth.exe") {
+    } else if same_path(&cur, &legacy_home().join("smooth.exe")) {
         (legacy_home().join("smooth.exe"), LEGACY_REMOVE)
     } else {
         return;
@@ -215,8 +225,14 @@ pub fn uninstall() -> Done {
     }
     let to = home().join("Veyntic.exe");
     let legacy_to = legacy_home().join("smooth.exe");
-    let _ = stop(&to);
-    let _ = stop(&legacy_to);
+    let cur = exe();
+    // 若由 Windows 設定點選解除安裝，執行中自身即為目標檔，不對自身呼 stop() 避免死等 6 秒
+    if !same_path(&cur, &to) {
+        let _ = stop(&to);
+    }
+    if !same_path(&cur, &legacy_to) {
+        let _ = stop(&legacy_to);
+    }
     taskbar::restore();
     if claude_undo().is_ok() {
         // Both were only there to give the status line back.
@@ -231,27 +247,39 @@ pub fn uninstall() -> Done {
     crate::update::clean_beside(&legacy_to);
     util::reg_delete_tree(HKEY_CURRENT_USER, REMOVE);
     util::reg_delete_tree(HKEY_CURRENT_USER, LEGACY_REMOVE);
-    // A folder chosen by a variable may hold more than our files.
+    // 分別檢查 SMOOTH_HOME 與 VEYNTIC_SMOOTH_HOME，避免誤刪使用者以環境變數指向的自訂目錄
     let ext_dir = veyntic_ext::config::ext_data_dir();
-    let ours = std::env::var_os("SMOOTH_HOME").is_none() && (util::data_dir().exists() || ext_dir.exists());
-    if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
-        let _ = std::fs::remove_dir_all(util::data_dir());
-        let _ = std::fs::remove_dir_all(&ext_dir);
-    } else if ours {
+    let own_main = std::env::var_os("SMOOTH_HOME").is_none() && util::data_dir().exists();
+    let own_ext = std::env::var_os("VEYNTIC_SMOOTH_HOME").is_none() && ext_dir.exists();
+    if (own_main || own_ext) && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
+        if own_main {
+            let _ = std::fs::remove_dir_all(util::data_dir());
+        }
+        if own_ext {
+            let _ = std::fs::remove_dir_all(&ext_dir);
+        }
+    } else if own_main {
         smooth_core::store::forget(&util::data_dir());
     }
     ask(tr("Smooth has been removed."), MB_OK | MB_ICONINFORMATION);
-    let cur = exe();
-    if cur == to || cur == legacy_to {
+    if same_path(&cur, &to) || same_path(&cur, &legacy_to) {
         let dir = cur.parent().map(Path::to_path_buf).unwrap_or_else(home);
+        let guard_exe = dir.join("veyntic-guard.exe");
         // A running program cannot delete itself, so a command does it a moment later:
-        // this one file, and its folder if nothing else is in it.
-        let line = format!("/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & rmdir \"{}\"", cur.display(), dir.display());
+        // this file, veyntic-guard.exe, and its folder if nothing else is in it.
+        let line = format!(
+            "/C ping -n 4 127.0.0.1 >nul & del /q \"{}\" & del /q \"{}\" & rmdir \"{}\"",
+            cur.display(),
+            guard_exe.display(),
+            dir.display()
+        );
         Command::new(util::system("cmd.exe")).raw_arg(line).current_dir(std::env::temp_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn().map_err(wrong)?;
     } else {
         let _ = std::fs::remove_file(&to);
+        let _ = std::fs::remove_file(home().join("veyntic-guard.exe"));
         let _ = std::fs::remove_dir(home());
         let _ = std::fs::remove_file(&legacy_to);
+        let _ = std::fs::remove_file(legacy_home().join("veyntic-guard.exe"));
         let _ = std::fs::remove_dir(legacy_home());
     }
     Ok(())
@@ -330,9 +358,9 @@ pub fn claude_setup() -> Result<(), String> {
     if p.exists() && !copy.exists() {
         std::fs::copy(&p, &copy).map_err(|e| e.to_string())?;
     }
-    // Runs in whatever shell Claude Code uses: forward slashes work in all of them.
+    // Runs in whatever shell Claude Code uses: forward slashes work in all of them; always quote to guard & / () metacharacters.
     let path = util::short_path(&exe()).replace('\\', "/");
-    let path = if path.contains(' ') { format!("\"{path}\"") } else { path };
+    let path = format!("\"{path}\"");
     let mut line = m.get("statusLine").and_then(|l| l.as_object()).cloned().unwrap_or_default();
     line.insert("type".into(), "command".into());
     line.insert("command".into(), format!("{path} {FLAG}").into());
@@ -416,5 +444,13 @@ mod tests {
         ] {
             assert_eq!(copy(own), None, "{own}");
         }
+    }
+
+    #[test]
+    fn compares_windows_paths_case_insensitively() {
+        assert!(super::same_path(
+            Path::new(r"C:\Users\Demo\AppData\Local\Programs\Veyntic\Veyntic.exe"),
+            Path::new(r"c:\users\demo\appdata\local\programs\veyntic\veyntic.exe")
+        ));
     }
 }

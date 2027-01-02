@@ -3,6 +3,7 @@
 
 pub mod clipboard_media;
 pub mod image_convert;
+pub mod image_tools;
 pub mod localsend;
 pub mod qrcode;
 pub mod webdrop;
@@ -12,7 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub use clipboard_media::{
-    dib_to_rgba, encode_rgba_to_png, read_clipboard_image_png, read_clipboard_text,
+    dib_to_rgba, encode_rgba_to_png, read_clipboard_file_paths, read_clipboard_image_png,
+    read_clipboard_text,
 };
 pub use image_convert::{
     convert_image_to_jpg, is_heic_file, maybe_convert_incoming_heic_to_jpg,
@@ -23,9 +25,34 @@ pub use localsend::{
 };
 pub use qrcode::{encode_qr, QrMatrix};
 pub use webdrop::{
-    detect_local_lan_ip, is_rfc1918_or_loopback, sanitize_relative_path, WebDropReceivedEvent,
-    WebDropServer, WebShareItem, WebShareKind, DEFAULT_WEBDROP_PORT,
+    detect_local_lan_ip, execute_remote_action, is_rfc1918_or_loopback,
+    list_local_rfc1918_interfaces, sanitize_relative_path, WebDropReceivedEvent, WebDropServer,
+    WebShareItem, WebShareKind, DEFAULT_WEBDROP_PORT,
 };
+
+/// #21 快傳雙向歷史紀錄項目。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferHistoryEntry {
+    pub timestamp: String,
+    pub direction: String, // "傳送" / "接收"
+    pub kind: String,      // "檔案" / "文字"
+    pub label: String,
+    pub target: String,    // 檔案路徑或純文字內容
+}
+
+/// #15 快傳即時進度快照。
+#[derive(Debug, Clone, Default)]
+pub struct TransferProgress {
+    pub active: bool,
+    pub file_name: String,
+    pub sent_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: u64,
+    pub file_index: usize,
+    pub file_count: usize,
+}
+
+use serde::{Deserialize, Serialize};
 
 /// 取得跨裝置快傳預設顯示名稱：自動帶入本機電腦名稱 `Veyntic (<主機名稱>)`，避免多台電腦同時顯示相同名稱無法區分。
 pub fn default_device_name() -> String {
@@ -55,6 +82,8 @@ pub struct TransferConfig {
     pub localsend_auto_accept: bool,
     /// 收到手機 .heic / .heif 照片時是否自動轉成通用 .jpg（預設 true）
     pub convert_heic_to_jpg: bool,
+    /// #31 收到檔案時依副檔名自動分類至 Images/Docs/Archives/Media 子資料夾
+    pub auto_classify_by_ext: bool,
 }
 
 impl Default for TransferConfig {
@@ -69,8 +98,29 @@ impl Default for TransferConfig {
             localsend_port: LOCALSEND_DEFAULT_PORT,
             localsend_auto_accept: false,
             convert_heic_to_jpg: true,
+            auto_classify_by_ext: false,
         }
     }
+}
+
+/// #31 依副檔名決定收檔子資料夾（`enabled == false` 或未知副檔名則保留於根目錄）。
+pub fn resolve_classified_dir(base: &Path, filename: &str, enabled: bool) -> PathBuf {
+    if !enabled {
+        return base.to_path_buf();
+    }
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let sub = match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "heif" | "bmp" | "svg" | "ico" | "avif" => "Images",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "rtf" | "json" | "xml" => "Docs",
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" => "Archives",
+        "mp4" | "mov" | "mkv" | "avi" | "webm" | "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" => "Media",
+        _ => return base.to_path_buf(),
+    };
+    base.join(sub)
 }
 
 /// 供 `ui-shell` 主面板直接渲染的跨裝置快傳狀態快照
@@ -89,6 +139,8 @@ pub struct TransferSnapshot {
     pub peers: Vec<LanPeer>,
     pub pending_requests: Vec<PendingTransferRequest>,
     pub lan_received: Vec<LanReceivedItem>,
+    pub history: Vec<TransferHistoryEntry>,
+    pub available_ips: Vec<(String, String)>,
 }
 
 /// 跨裝置快傳統一管理器（整合 Web Drop 與 LocalSend v2，按需啟停）
@@ -96,6 +148,9 @@ pub struct TransferManager {
     config: TransferConfig,
     webdrop: Option<WebDropServer>,
     localsend: Option<Arc<LocalSendService>>,
+    remote_enabled: bool,
+    preferred_ip: Option<String>,
+    history: Vec<TransferHistoryEntry>,
 }
 
 impl Default for TransferManager {
@@ -111,7 +166,84 @@ impl TransferManager {
             config,
             webdrop: None,
             localsend: None,
+            remote_enabled: false,
+            preferred_ip: None,
+            history: Vec::new(),
         }
+    }
+
+    /// #18 設定是否啟用手機瀏覽器遠端遙控面板（Web Remote）
+    pub fn set_remote_enabled(&mut self, enabled: bool) {
+        self.remote_enabled = enabled;
+        if let Some(ref wd) = self.webdrop {
+            wd.set_remote_enabled(enabled);
+        }
+    }
+
+    /// #20 輪替 Web Drop 顯示與 QR Code 使用的本機 RFC1918 網卡 IP，回傳 `(ip, label)`。
+    pub fn cycle_webdrop_ip(&mut self) -> Option<(String, String)> {
+        let list = list_local_rfc1918_interfaces();
+        if list.is_empty() {
+            return None;
+        }
+        let cur_ip = self.preferred_ip.as_deref().or_else(|| self.webdrop.as_ref().map(|w| w.lan_ip.as_str()));
+        let cur_idx = cur_ip
+            .and_then(|c| list.iter().position(|(ip, _)| ip.to_string() == c))
+            .unwrap_or(0);
+        let next_idx = (cur_idx + 1) % list.len();
+        let (ip, label) = list[next_idx];
+        let ip_s = ip.to_string();
+        self.preferred_ip = Some(ip_s.clone());
+        if let Some(ref mut wd) = self.webdrop {
+            wd.set_lan_ip(ip_s.clone());
+        }
+        Some((ip_s, label.to_string()))
+    }
+
+    /// #20 指定偏好 IPv4 位址。
+    pub fn set_preferred_ip(&mut self, ip: Option<String>) {
+        self.preferred_ip = ip.clone();
+        if let (Some(ref mut wd), Some(ref ip_s)) = (&mut self.webdrop, &ip) {
+            if !ip_s.trim().is_empty() {
+                wd.set_lan_ip(ip_s.clone());
+            }
+        }
+    }
+
+    /// #21 記錄一筆快傳雙向歷史（上限保留最新 30 筆）。
+    pub fn record_history(&mut self, direction: &str, kind: &str, label: &str, target: &str) {
+        let ts = {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let tod = secs % 86_400;
+            // 簡易 UTC+8 顯示
+            let h = ((tod / 3600) + 8) % 24;
+            let m = (tod % 3600) / 60;
+            format!("{h:02}:{m:02}")
+        };
+        self.history.insert(
+            0,
+            TransferHistoryEntry {
+                timestamp: ts,
+                direction: direction.to_string(),
+                kind: kind.to_string(),
+                label: label.to_string(),
+                target: target.to_string(),
+            },
+        );
+        self.history.truncate(30);
+    }
+
+    /// #21 讀取近期雙向歷史紀錄。
+    pub fn history(&self) -> &[TransferHistoryEntry] {
+        &self.history
+    }
+
+    /// #21 清空快傳歷史紀錄。
+    pub fn clear_history(&mut self) {
+        self.history.clear();
     }
 
     /// 是否正在運行
@@ -129,13 +261,20 @@ impl TransferManager {
         if self.is_running() {
             return Ok(self.snapshot());
         }
-        let wd = WebDropServer::start_with_options(
+        let mut wd = WebDropServer::start_with_options(
             self.config.webdrop_port,
             self.config.device_name.clone(),
             self.config.receive_dir.clone(),
             Vec::new(),
         )?;
         wd.set_convert_heic_to_jpg(self.config.convert_heic_to_jpg);
+        wd.set_auto_classify_by_ext(self.config.auto_classify_by_ext);
+        wd.set_remote_enabled(self.remote_enabled);
+        if let Some(ref ip) = self.preferred_ip {
+            if !ip.trim().is_empty() {
+                wd.set_lan_ip(ip.clone());
+            }
+        }
 
         // LocalSend 啟動失敗不阻斷 Web Drop，僅記錄並降級運作
         let ls = LocalSendService::start(
@@ -148,6 +287,7 @@ impl TransferManager {
         .ok();
         if let Some(ref ls) = ls {
             ls.set_convert_heic_to_jpg(self.config.convert_heic_to_jpg);
+            ls.set_auto_classify_by_ext(self.config.auto_classify_by_ext);
         }
 
         self.webdrop = Some(wd);
@@ -171,12 +311,14 @@ impl TransferManager {
             wd.set_device_name(config.device_name.clone());
             wd.set_receive_dir(config.receive_dir.clone());
             wd.set_convert_heic_to_jpg(config.convert_heic_to_jpg);
+            wd.set_auto_classify_by_ext(config.auto_classify_by_ext);
         }
         if let Some(ref ls) = self.localsend {
             ls.set_device_name(config.device_name.clone());
             ls.set_receive_dir(config.receive_dir.clone());
             ls.set_auto_accept(config.localsend_auto_accept);
             ls.set_convert_heic_to_jpg(config.convert_heic_to_jpg);
+            ls.set_auto_classify_by_ext(config.auto_classify_by_ext);
         }
         self.config = config;
     }
@@ -186,6 +328,11 @@ impl TransferManager {
         let mut snap = TransferSnapshot {
             active: self.is_running(),
             receive_dir: self.config.receive_dir.clone(),
+            history: self.history.clone(),
+            available_ips: list_local_rfc1918_interfaces()
+                .into_iter()
+                .map(|(ip, lbl)| (ip.to_string(), lbl.to_string()))
+                .collect(),
             ..Default::default()
         };
         if let Some(ref wd) = self.webdrop {
@@ -242,6 +389,24 @@ impl TransferManager {
             .as_ref()
             .ok_or_else(|| "請先啟動跨裝置快傳服務。".to_string())?;
         wd.add_share_text(text)
+    }
+
+    /// 推送本機照片檔案至手機 Web Drop 清單（支援行動網頁內嵌縮圖預覽）
+    pub fn add_web_share_photo_file(&self, path: &Path) -> Result<WebShareItem, String> {
+        let wd = self
+            .webdrop
+            .as_ref()
+            .ok_or_else(|| "請先啟動跨裝置快傳服務。".to_string())?;
+        wd.add_share_photo_file(path)
+    }
+
+    /// 推送記憶體圖片位元組（例如剪貼簿截圖）至手機 Web Drop 清單，避免因暫存檔清除造成破圖 404
+    pub fn add_web_share_image_bytes(&self, png_bytes: Vec<u8>, title: &str) -> Result<WebShareItem, String> {
+        let wd = self
+            .webdrop
+            .as_ref()
+            .ok_or_else(|| "請先啟動跨裝置快傳服務。".to_string())?;
+        wd.add_share_image_bytes(png_bytes, title)
     }
 
     /// 移除指定 Web Drop 分享項目
@@ -407,5 +572,16 @@ mod tests {
         // 清空時應自動回復為系統電腦預設名稱
         ls.set_device_name("   ".to_string());
         ls.stop();
+    }
+
+    #[test]
+    fn classifies_received_files_by_extension() {
+        let base = PathBuf::from("C:\\Drop");
+        assert_eq!(resolve_classified_dir(&base, "photo.HEIC", true), base.join("Images"));
+        assert_eq!(resolve_classified_dir(&base, "report.pdf", true), base.join("Docs"));
+        assert_eq!(resolve_classified_dir(&base, "pack.zip", true), base.join("Archives"));
+        assert_eq!(resolve_classified_dir(&base, "clip.mp4", true), base.join("Media"));
+        assert_eq!(resolve_classified_dir(&base, "data.bin", true), base);
+        assert_eq!(resolve_classified_dir(&base, "photo.jpg", false), base);
     }
 }

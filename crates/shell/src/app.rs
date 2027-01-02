@@ -334,6 +334,19 @@ pub struct App {
     pins_were: Vec<String>,
     /// Veyntic 擴充執行期容器（SmartPower、跨裝置快傳、Gemini Live 即時字幕、更新）。
     pub ext_rt: veyntic_ext::ExtRuntime,
+    /// #46 設定即時復原堆疊（上限 10 份）與遞迴保護旗標。
+    pub config_undo_stack: Vec<Config>,
+    pub in_config_undo: bool,
+    /// #39 / #30 / #7 / #42 / #43 / #9 / #8 狀態追蹤欄位。
+    pub last_net_online: Option<bool>,
+    pub last_headset_battery: HashMap<String, u8>,
+    pub alerted_meetings: std::collections::HashSet<(String, i64)>,
+    pub last_auto_theme_slot: Option<bool>,
+    pub low_batt_saved_look: Option<(smooth_core::config::Glass, bool)>,
+    pub last_rename_undo: Vec<(PathBuf, PathBuf)>,
+    pub recent_copy_stamps: std::collections::VecDeque<(Instant, u64)>,
+    pub known_win_hwnds: std::collections::HashSet<isize>,
+    pub startup_ms: u64,
     quit: bool,
 }
 
@@ -470,6 +483,17 @@ impl App {
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             ext_rt: veyntic_ext::ExtRuntime::load(),
+            config_undo_stack: Vec::new(),
+            in_config_undo: false,
+            last_net_online: None,
+            last_headset_battery: HashMap::new(),
+            alerted_meetings: std::collections::HashSet::new(),
+            last_auto_theme_slot: None,
+            low_batt_saved_look: None,
+            last_rename_undo: Vec::new(),
+            recent_copy_stamps: std::collections::VecDeque::new(),
+            known_win_hwnds: std::collections::HashSet::new(),
+            startup_ms: crate::START_INSTANT.get().map(|t| t.elapsed().as_millis() as u64).unwrap_or(0),
             quit: false,
         };
         a.tidy();
@@ -480,6 +504,8 @@ impl App {
         crate::clips::sweep(&a.st.stash);
         a.look();
         a.windows();
+        // 先載入擴充設定與例外規則，確保 take_over() / wins::watch() 立即啟用前景位置追蹤
+        a.init_ext();
         a.build()?;
         // take_over reserves space after asking Explorer to hide its bar. Reserving it
         // in build would queue a strip helper per screen ahead of that request.
@@ -499,7 +525,7 @@ impl App {
             a.at(t, now);
         }
         a.look_at_keyboard();
-        a.init_ext();
+        a.refresh_open_windows_for_rules();
         a.arrived();
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
@@ -741,6 +767,56 @@ impl App {
                 self.power();
                 self.look_at_keyboard();
                 self.screen_time();
+                // #7 會議前 1～3 分鐘提醒（`ev.start` 與 `self.st.now` 皆為本地秒數）
+                if self.st.ext.meeting_pre_alert_enabled {
+                    let mut upcoming: Option<(String, i64)> = None;
+                    for ev in &self.st.events {
+                        let diff_secs = ev.start - self.st.now;
+                        if (60..=210).contains(&diff_secs) {
+                            let key = (ev.title.clone(), ev.start);
+                            if self.alerted_meetings.insert(key) {
+                                upcoming = Some((ev.title.clone(), (diff_secs + 59) / 60));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some((title, mins_left)) = upcoming {
+                        self.say("會議即將開始", &format!("「{title}」將於 {mins_left} 分鐘後開始"));
+                    }
+                }
+                // #42 依時間自動切換深淺色主題
+                if self.st.ext.auto_theme_schedule_enabled {
+                    let hour = ((self.st.now.div_euclid(3600)).rem_euclid(24)) as u8;
+                    let lh = self.ext_rt.settings.auto_theme_light_hour.min(23);
+                    let dh = self.ext_rt.settings.auto_theme_dark_hour.min(23);
+                    let want_light = if lh < dh { hour >= lh && hour < dh } else { hour >= lh || hour < dh };
+                    if self.last_auto_theme_slot != Some(want_light) {
+                        self.last_auto_theme_slot = Some(want_light);
+                        let target_theme = if want_light {
+                            smooth_core::config::Theme::Light
+                        } else {
+                            smooth_core::config::Theme::Dark
+                        };
+                        if self.st.cfg.look.theme != target_theme {
+                            self.set(|c| c.look.theme = target_theme);
+                        }
+                    }
+                }
+                // #48 台灣農曆與節日倒數膠囊更新
+                if self.st.ext.tw_holiday_capsule_enabled {
+                    let custom: Vec<smooth_core::tw_calendar::Anniversary> = self
+                        .ext_rt
+                        .settings
+                        .tw_custom_anniversaries
+                        .iter()
+                        .map(|(n, m, d)| smooth_core::tw_calendar::Anniversary { name: n.clone(), month: *m, day: *d })
+                        .collect();
+                    let label = smooth_core::tw_calendar::capsule_label(self.st.today(), &custom);
+                    if self.st.ext.tw_holiday_label != label {
+                        self.st.ext.tw_holiday_label = label;
+                        self.dirty |= topic::PILL;
+                    }
+                }
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
             }
             Tick::Clock => {
@@ -753,6 +829,11 @@ impl App {
             Tick::Second => {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
+                } else if self.st.ext.timer_corner_enabled {
+                    if let Some(t) = &self.st.timer {
+                        let lbl = self.st.ext.timer_reminder_label.as_deref().unwrap_or("");
+                        veyntic_ext::mini_widgets::set_timer_corner(true, t.left().as_secs(), lbl);
+                    }
                 }
                 self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
             }
@@ -780,6 +861,16 @@ impl App {
             }
             Tick::Pill => {
                 let now = Instant::now();
+                // 清除已到期的暫時動態膠囊計時，避免 App::demand 永久以 1ms 空轉重繪
+                if self.st.volume_until.is_some_and(|t| t <= now) {
+                    self.st.volume_until = None;
+                }
+                if self.st.keyboard_until.is_some_and(|t| t <= now) {
+                    self.st.keyboard_until = None;
+                }
+                if self.st.song_until.is_some_and(|t| t <= now) {
+                    self.st.song_until = None;
+                }
                 if self.st.toast.as_ref().is_some_and(|t| t.until <= now) {
                     self.st.toast = None;
                 }
@@ -1082,6 +1173,18 @@ impl App {
             }
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
+            Ev::Call(Call::SendFile) => {
+                let p = veyntic_ext::config::ext_data_dir().join("pending-send.txt");
+                if let Ok(path_str) = std::fs::read_to_string(&p) {
+                    let _ = std::fs::remove_file(&p);
+                    let target = std::path::PathBuf::from(path_str.trim());
+                    if target.exists() {
+                        self.st.tab = Tab::Tools;
+                        self.open(What::Home, None, None);
+                        self.on_ext_path_picked(crate::jobs::ExtPickKind::ShareTransferFile, Some(target));
+                    }
+                }
+            }
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at) => self.dragged(h, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
@@ -1289,6 +1392,15 @@ impl App {
             }
         }
         st.track = t;
+        // #21 迷你專輯封面懸浮角標即時同步
+        if self.st.ext.mini_media_corner_enabled {
+            let show = self.st.track.as_ref().is_some();
+            let title = self.st.track.as_ref().map(|x| x.title.clone()).unwrap_or_default();
+            let cover = self.st.track.as_ref().and_then(|x| x.cover.as_ref().map(|p| (p.w, p.h, p.bgra.clone())));
+            let tx = self.to.media.clone();
+            let cb = std::sync::Arc::new(move || { let _ = tx.send(media::Cmd::Toggle); });
+            veyntic_ext::mini_widgets::set_mini_media(show, &title, cover, Some(cb));
+        }
         self.dirty |= topic::MEDIA;
     }
 
@@ -1324,6 +1436,13 @@ impl App {
                 if !mine && st.sound != s {
                     let turned = st.sound.device == s.device && (st.sound.volume, st.sound.muted) != (s.volume, s.muted);
                     st.sound = s;
+                    // #23 麥克風靜音紅點浮窗同步
+                    if st.ext.mic_indicator_enabled {
+                        let muted = st.sound.quiet.unwrap_or(false);
+                        let tx = self.to.audio.clone();
+                        let cb = std::sync::Arc::new(move || { let _ = tx.send(audio::Cmd::MuteMicrophones(!muted)); });
+                        veyntic_ext::mini_widgets::set_mic_indicator(true, muted, Some(cb));
+                    }
                     self.dirty |= topic::SOUND;
                     if turned && self.bubble.1.volume(Instant::now()) {
                         self.instead_of_bubble();
@@ -1337,8 +1456,36 @@ impl App {
                     n.keep_switches(&st.net);
                 }
                 if st.net != n {
-                    st.net = n;
+                    // #39 網路斷線／恢復邊緣提示
+                    let mut say_net: Option<&'static str> = None;
+                    if st.ext.network_drop_alert_enabled {
+                        if let Some(prev) = self.last_net_online {
+                            if prev != n.online {
+                                say_net = Some(if n.online { "網路已恢復連線" } else { "偵測到網路已中斷" });
+                            }
+                        }
+                        self.last_net_online = Some(n.online);
+                    }
+                    // #30 藍牙耳機電量低於 20% 主動膠囊提醒
+                    let mut low_batt_msg: Option<String> = None;
+                    if st.ext.headset_low_battery_alert_enabled {
+                        for d in &n.devices {
+                            if let Some(b) = d.battery {
+                                let prev = self.last_headset_battery.insert(d.name.clone(), b);
+                                if b <= 20 && prev.is_none_or(|p| p > 20) && low_batt_msg.is_none() {
+                                    low_batt_msg = Some(format!("{} 目前電量 {}%", d.name, b));
+                                }
+                            }
+                        }
+                    }
+                    self.st.net = n;
                     self.dirty |= topic::NET;
+                    if let Some(m) = say_net {
+                        self.say("網路狀態", m);
+                    }
+                    if let Some(m) = low_batt_msg {
+                        self.say("耳機電量偏低", &m);
+                    }
                 }
             }
             Msg::Screens(v) => {
@@ -1370,6 +1517,22 @@ impl App {
             Msg::Notes(e) => self.notes(e),
             Msg::Tray(e) => self.tray(e),
             Msg::NotSaved(p) => self.not_saved(&p),
+            Msg::ExtAsyncResult { kind, title, body } => match kind {
+                1 => {
+                    self.st.ext.latency_report = body;
+                    self.dirty |= topic::VIEW;
+                }
+                2 => {
+                    self.st.ext.public_ip_report = body;
+                    self.dirty |= topic::VIEW;
+                }
+                3 => {
+                    self.copy(&body);
+                    self.say(&title, "已自動複製至剪貼簿");
+                    self.dirty |= topic::VIEW;
+                }
+                _ => self.say(&title, &body),
+            },
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Foreground) => {
                 self.tray_foreground(false);
@@ -1598,6 +1761,7 @@ impl App {
             Msg::ExtTransferSent(res) => self.on_ext_transfer_sent(res),
             Msg::ExtPathPicked(kind, path) => self.on_ext_path_picked(kind, path),
             Msg::ExtTranslatePos(x, y) => self.on_ext_translate_pos(x, y),
+            Msg::ExtClipboardPrepared(res) => self.on_ext_clipboard_prepared(res),
         }
     }
 
@@ -1728,6 +1892,7 @@ impl App {
             return;
         }
         self.start_over();
+        self.maybe_auto_switch_profile();
         // The screens may still be waking up.
         self.after(Tick::Display, 2000);
     }
@@ -1777,8 +1942,12 @@ impl App {
         // The list of Windows does the job when ours has nothing to show.
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
+        keys::PALETTE.store(on && self.st.ext.command_palette_enabled, Relaxed);
+        keys::MIC_MUTE_KEY.store(on, Relaxed);
+        keys::BOSS_KEY.store(on, Relaxed);
+        keys::JUMP_CURSOR_KEY.store(on, Relaxed);
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips) {
+        if win_only || alt_tab || on {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -1908,6 +2077,23 @@ impl App {
             self.dirty |= topic::VIEW;
         }
         st.attention.retain(|h| owner.contains_key(h));
+        // #16 新開啟特定 App 自動移至指定副螢幕（複用現有視窗列舉通知，零新 Hook）
+        if st.ext.app_monitor_rules_enabled && !self.known_win_hwnds.is_empty() && !self.ext_rt.settings.app_monitor_rules.is_empty() {
+            for w in &list {
+                if !self.known_win_hwnds.contains(&w.hwnd) && !w.minimized && !w.exe.is_empty() {
+                    let exe_low = crate::ext::exe_basename_lower(&w.exe);
+                    if let Some((_, target_idx)) = self.ext_rt.settings.app_monitor_rules.iter().find(|(e, _)| e.eq_ignore_ascii_case(&exe_low)) {
+                        let hwnd = w.hwnd;
+                        let idx = *target_idx;
+                        let _ = std::thread::Builder::new().name("veyntic-win-mon".into()).spawn(move || {
+                            std::thread::sleep(Duration::from_millis(200));
+                            let _ = veyntic_ext::window_layout::move_window_to_monitor_index(hwnd, idx);
+                        });
+                    }
+                }
+            }
+        }
+        self.known_win_hwnds = list.iter().map(|w| w.hwnd).collect();
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         self.recent.retain(|h| wins::exists(*h));
         self.activated();
@@ -2086,7 +2272,37 @@ impl App {
             self.st.battery = b;
             self.dirty |= topic::POWER;
         }
-        power_source_changed(before, b)
+        let changed = power_source_changed(before, b);
+        // #49 插拔電源自動提示目前智慧省電模式
+        if changed && before.is_some() && self.st.ext.power_change_toast_enabled {
+            let src = if b.is_some_and(|x| x.plugged) { "已接上外接電源" } else { "已切換電池供電" };
+            let epp = match self.st.ext.power_epp_mode {
+                EppPreset::Performance => "效能",
+                EppPreset::Balanced => "平衡",
+                EppPreset::Eco => "節能",
+            };
+            self.say("電源狀態切換", &format!("{src}（智慧省電：{epp}）"));
+        }
+        // #43 低電量自動降耗／恢復外觀
+        if self.st.ext.low_battery_saver_enabled {
+            if let Some(bat) = b {
+                if !bat.plugged && bat.percent < 20 && self.low_batt_saved_look.is_none() {
+                    self.low_batt_saved_look = Some((self.st.cfg.look.glass, self.st.cfg.look.marquee));
+                    self.set(|c| {
+                        c.look.glass = smooth_core::config::Glass::Solid;
+                        c.look.marquee = false;
+                    });
+                } else if (bat.plugged || bat.percent >= 25) && self.low_batt_saved_look.is_some() {
+                    if let Some((gl, mq)) = self.low_batt_saved_look.take() {
+                        self.set(|c| {
+                            c.look.glass = gl;
+                            c.look.marquee = mq;
+                        });
+                    }
+                }
+            }
+        }
+        changed
     }
     fn refresh_power(&mut self) {
         let _ = self.to.power.send(power::Pick::Refresh);
@@ -2303,6 +2519,8 @@ impl App {
                 for (f, t) in [(Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
+                self.st.drafts.insert(Field::TransferAlias, TextBox::new(&self.st.ext.transfer_alias));
+                self.st.drafts.insert(Field::GeminiModel, TextBox::new(&self.st.ext.translate_model));
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
             }
@@ -2506,16 +2724,18 @@ impl App {
         self.tray_menu.as_ref().is_some_and(|m| matches!(m.focus, MenuFocus::Waiting) || wins::menu_of(m.pid, |h| self.st.wins.iter().any(|w| w.hwnd == h)))
     }
     fn clear_tray_menu(&mut self) {
-        self.tray_menu = None;
+        let had = self.tray_menu.take().is_some();
         self.cancel(Tick::TrayMenu);
-        self.make_way(0);
+        if had {
+            self.make_way(0);
+        }
     }
     /// What a tray icon opens may lie where the bar is, and not all of it stays on top by itself. The bar goes below it, but
     /// not below a window that is there to stay.
     fn make_way(&mut self, front: isize) {
         let menu = self.tray_menu.as_ref().filter(|m| m.focus == MenuFocus::App && !wins::stays(front));
         for s in &mut self.screens {
-            s.make_way(if menu.is_some_and(|m| m.input == s.input) { front } else { 0 });
+            s.make_way_tray(if menu.is_some_and(|m| m.input == s.input) { front } else { 0 });
         }
     }
 
@@ -2723,8 +2943,16 @@ impl App {
         unsafe {
             let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
         }
+        let custom_lbl = self.st.ext.timer_reminder_label.take();
+        if self.st.ext.timer_corner_enabled {
+            veyntic_ext::mini_widgets::set_timer_corner(false, 0, "");
+        }
         let len = smooth_core::i18n::exact(t.total);
-        self.say(if t.focus { tr("Focus is over") } else { tr("Time is up") }, &len);
+        let title = custom_lbl.as_deref().unwrap_or(if t.focus { tr("Focus is over") } else { tr("Time is up") });
+        self.say(title, &len);
+        if self.st.ext.worklog_enabled {
+            let _ = veyntic_ext::worklog::append_entry("計時", &format!("{title}（{len}）"));
+        }
         self.dirty |= topic::TIMER;
     }
 
@@ -2738,6 +2966,13 @@ impl App {
         let now = self.st.cfg.clone();
         if was == now {
             return;
+        }
+        if !self.in_config_undo {
+            self.config_undo_stack.push(was.clone());
+            if self.config_undo_stack.len() > 10 {
+                self.config_undo_stack.remove(0);
+            }
+            self.st.ext.config_undo_count = self.config_undo_stack.len();
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);

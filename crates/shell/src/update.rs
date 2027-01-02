@@ -52,6 +52,21 @@ pub fn clean_beside(exe: &Path) {
     for extra in ["Veyntic.exe.old", "smooth.exe.old", "veyntic-guard.exe.old"] {
         let _ = std::fs::remove_file(exe.with_file_name(extra));
     }
+    // 清理 veyntic-guard 併發更名閃避可能產生的 *.old.<ms> 殘留備份檔
+    if let Some(dir) = exe.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy().to_ascii_lowercase();
+                if s.starts_with("veyntic.exe.old.")
+                    || s.starts_with("smooth.exe.old.")
+                    || s.starts_with("veyntic-guard.exe.old.")
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
 }
 
 /// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.

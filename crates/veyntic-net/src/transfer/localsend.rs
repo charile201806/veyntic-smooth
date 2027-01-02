@@ -18,7 +18,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::webdrop::{build_unique_incoming_path, is_rfc1918_or_loopback};
+use super::webdrop::{create_unique_incoming_file, is_rfc1918_or_loopback, list_local_rfc1918_ipv4s};
+
+/// WinHTTP 單次 HTTP 回應讀取上限（防止區網惡意無限長回應導致 OOM）
+const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// LocalSend 單檔接收上限（#22 放寬至 64 GiB，全程 u64 串流不進記憶體）與純文字訊息上限（1 MiB）
+const MAX_LOCALSEND_UPLOAD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_LOCALSEND_TEXT_BYTES: u64 = 1024 * 1024;
+/// LocalSend 同時處理 TCP 與 UDP `/register` 回呼的最大併發執行緒數
+const MAX_CONCURRENT_TCP_CONNS: usize = 16;
+const MAX_CONCURRENT_REG_THREADS: usize = 4;
 
 /// LocalSend v2 預設 Multicast 群組位址
 pub const LOCALSEND_MULTICAST_IP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 167);
@@ -93,6 +102,7 @@ struct LocalSendShared {
     receive_dir: PathBuf,
     auto_accept: bool,
     convert_heic_to_jpg: bool,
+    auto_classify_by_ext: bool,
     peers: HashMap<String, LanPeer>,
     sessions: HashMap<String, ReceiveSession>,
     pending: HashMap<String, Arc<(Mutex<PendingDecision>, Condvar)>>,
@@ -143,6 +153,7 @@ impl LocalSendService {
             receive_dir,
             auto_accept,
             convert_heic_to_jpg: true,
+            auto_classify_by_ext: false,
             peers: HashMap::new(),
             sessions: HashMap::new(),
             pending: HashMap::new(),
@@ -152,23 +163,40 @@ impl LocalSendService {
 
         let mut handles = Vec::new();
 
-        // 1. TCP 接收執行緒
+        // 1. TCP 接收執行緒（限制最大並行連線數防止執行緒耗盡）
         {
             let r = Arc::clone(&running);
             let s = Arc::clone(&shared);
             handles.push(thread::spawn(move || {
+                let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 while r.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, addr)) => {
+                            if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_TCP_CONNS {
+                                drop(stream);
+                                continue;
+                            }
+                            active_conns.fetch_add(1, Ordering::Relaxed);
+                            let active_guard = Arc::clone(&active_conns);
                             let s_req = Arc::clone(&s);
-                            let _ = thread::Builder::new()
+                            let spawned = thread::Builder::new()
                                 .name("localsend-tcp".to_string())
                                 .spawn(move || {
+                                    struct ConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+                                    impl Drop for ConnGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    let _guard = ConnGuard(active_guard);
                                     let _ = stream.set_nonblocking(false);
                                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                                     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
                                     let _ = handle_tcp_client(stream, addr, &s_req);
                                 });
+                            if spawned.is_err() {
+                                active_conns.fetch_sub(1, Ordering::Relaxed);
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(35));
@@ -311,6 +339,13 @@ impl LocalSendService {
         }
     }
 
+    /// #31 設定收檔時是否依副檔名自動分類子資料夾
+    pub fn set_auto_classify_by_ext(&self, enabled: bool) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.auto_classify_by_ext = enabled;
+        }
+    }
+
     /// 即時更新是否自動接受傳入的 LocalSend 檔案／文字請求
     pub fn set_auto_accept(&self, enabled: bool) {
         if let Ok(mut guard) = self.shared.lock() {
@@ -330,7 +365,10 @@ impl LocalSendService {
         for (idx, path) in file_paths.iter().enumerate() {
             let meta = fs::metadata(path)
                 .map_err(|e| format!("無法讀取檔案 {}：{}", path.display(), e))?;
-            if meta.len() > u32::MAX as u64 {
+            if !meta.is_file() {
+                return Err(format!("僅支援傳送單一檔案，不支援資料夾：{}", path.display()));
+            }
+            if meta.len() >= u32::MAX as u64 {
                 return Err(format!(
                     "檔案「{}」超過單檔 4GB 傳輸上限（WinHTTP Content-Length 限制）。",
                     path.display()
@@ -421,6 +459,10 @@ impl LocalSendService {
             uploaded += 1;
         }
 
+        if uploaded == 0 {
+            return Err(format!("對方裝置「{}」未接受任何檔案。", peer.alias));
+        }
+
         Ok(format!(
             "已透過 LocalSend 傳送 {} 個檔案至「{}」",
             uploaded, peer.alias
@@ -474,32 +516,34 @@ impl LocalSendService {
             };
         }
 
-        if let Ok(reply) = serde_json::from_str::<Value>(&body) {
-            if let (Some(sid), Some(tok)) = (
-                reply.get("sessionId").and_then(|v| v.as_str()),
-                reply
-                    .get("files")
-                    .and_then(|f| f.get("m1"))
-                    .and_then(|v| v.as_str()),
-            ) {
-                let path = format!(
-                    "/api/localsend/v2/upload?sessionId={}&fileId=m1&token={}",
-                    url_encode(sid),
-                    url_encode(tok)
-                );
-                let (up_status, _) = send_http_request(
-                    &peer.protocol,
-                    &peer.ip,
-                    peer.port,
-                    "POST",
-                    &path,
-                    "text/plain; charset=utf-8",
-                    payload,
-                )?;
-                if !(200..300).contains(&up_status) {
-                    return Err(format!("傳送文字至 LocalSend 失敗（HTTP {}）。", up_status));
-                }
-            }
+        let reply: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("解析 LocalSend 文字回應失敗：{}", e))?;
+        let Some(sid) = reply.get("sessionId").and_then(|v| v.as_str()) else {
+            return Err("對方裝置未回傳有效的 sessionId。".to_string());
+        };
+        let Some(tok) = reply
+            .get("files")
+            .and_then(|f| f.get("m1"))
+            .and_then(|v| v.as_str())
+        else {
+            return Err(format!("對方裝置「{}」未接受文字訊息。", peer.alias));
+        };
+        let path = format!(
+            "/api/localsend/v2/upload?sessionId={}&fileId=m1&token={}",
+            url_encode(sid),
+            url_encode(tok)
+        );
+        let (up_status, _) = send_http_request(
+            &peer.protocol,
+            &peer.ip,
+            peer.port,
+            "POST",
+            &path,
+            "text/plain; charset=utf-8",
+            payload,
+        )?;
+        if !(200..300).contains(&up_status) {
+            return Err(format!("傳送文字至 LocalSend 失敗（HTTP {}）。", up_status));
         }
         Ok(format!("已傳送文字至「{}」", peer.alias))
     }
@@ -621,13 +665,86 @@ fn generate_local_fingerprint(device_name: &str) -> String {
     hex
 }
 
+fn bind_udp_multicast_reuse(port: u16) -> std::io::Result<UdpSocket> {
+    use std::os::windows::io::FromRawSocket;
+    #[repr(C)]
+    struct SockAddrIn {
+        sin_family: u16,
+        sin_port: u16,
+        sin_addr: [u8; 4],
+        sin_zero: [u8; 8],
+    }
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn socket(af: i32, kind: i32, protocol: i32) -> usize;
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+        fn bind(s: usize, name: *const SockAddrIn, namelen: i32) -> i32;
+        fn closesocket(s: usize) -> i32;
+    }
+    // 先確保 Winsock 已由標準庫初始化
+    let _wsa = UdpSocket::bind("0.0.0.0:0")?;
+    unsafe {
+        let s = socket(2 /* AF_INET */, 2 /* SOCK_DGRAM */, 17 /* IPPROTO_UDP */);
+        if s == usize::MAX {
+            return Err(std::io::Error::last_os_error());
+        }
+        let one: i32 = 1;
+        let _ = setsockopt(
+            s,
+            0xFFFF, // SOL_SOCKET
+            0x0004, // SO_REUSEADDR
+            &one as *const i32 as *const u8,
+            std::mem::size_of::<i32>() as i32,
+        );
+        let addr = SockAddrIn {
+            sin_family: 2,
+            sin_port: port.to_be(),
+            sin_addr: [0, 0, 0, 0],
+            sin_zero: [0; 8],
+        };
+        if bind(s, &addr, std::mem::size_of::<SockAddrIn>() as i32) != 0 {
+            let err = std::io::Error::last_os_error();
+            closesocket(s);
+            return Err(err);
+        }
+        Ok(UdpSocket::from_raw_socket(s as std::os::windows::io::RawSocket))
+    }
+}
+
+fn set_multicast_interface(sock: &UdpSocket, iface_ip: Ipv4Addr) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+    let octets = iface_ip.octets();
+    unsafe {
+        let _ = setsockopt(
+            sock.as_raw_socket() as usize,
+            0, // IPPROTO_IP
+            9, // IP_MULTICAST_IF
+            octets.as_ptr(),
+            4,
+        );
+    }
+}
+
 fn run_udp_multicast_listener(running: Arc<AtomicBool>, shared: Arc<Mutex<LocalSendShared>>) {
-    let Ok(sock) = UdpSocket::bind(("0.0.0.0", LOCALSEND_DEFAULT_PORT)) else {
+    let Ok(sock) = bind_udp_multicast_reuse(LOCALSEND_DEFAULT_PORT) else {
         return;
     };
-    let _ = sock.join_multicast_v4(&LOCALSEND_MULTICAST_IP, &Ipv4Addr::UNSPECIFIED);
+    let ifaces = list_local_rfc1918_ipv4s();
+    if ifaces.is_empty() {
+        let _ = sock.join_multicast_v4(&LOCALSEND_MULTICAST_IP, &Ipv4Addr::UNSPECIFIED);
+    } else {
+        for iface in &ifaces {
+            let _ = sock.join_multicast_v4(&LOCALSEND_MULTICAST_IP, iface);
+        }
+    }
     let _ = sock.set_read_timeout(Some(Duration::from_millis(350)));
 
+    let mut reg_throttle: HashMap<String, Instant> = HashMap::new();
+    let active_regs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut buf = [0u8; 8192];
     while running.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
@@ -635,11 +752,27 @@ fn run_udp_multicast_listener(running: Arc<AtomicBool>, shared: Arc<Mutex<LocalS
                 if !is_rfc1918_or_loopback(src.ip()) {
                     continue;
                 }
+                let src_ip = src.ip().to_string();
                 let text = String::from_utf8_lossy(&buf[..n]);
                 if let Some((peer, is_announce)) =
-                    parse_and_register_peer(&text, &src.ip().to_string(), &shared)
+                    parse_and_register_peer(&text, &src_ip, &shared)
                 {
                     if is_announce {
+                        let now = Instant::now();
+                        if reg_throttle.len() > 128 {
+                            reg_throttle.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
+                        }
+                        if reg_throttle
+                            .get(&src_ip)
+                            .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(10))
+                        {
+                            continue;
+                        }
+                        if active_regs.load(Ordering::Relaxed) >= MAX_CONCURRENT_REG_THREADS {
+                            continue;
+                        }
+                        reg_throttle.insert(src_ip, now);
+
                         let body = shared
                             .lock()
                             .ok()
@@ -656,13 +789,22 @@ fn run_udp_multicast_listener(running: Arc<AtomicBool>, shared: Arc<Mutex<LocalS
                             })
                             .unwrap_or_default();
                         if !body.is_empty() {
+                            active_regs.fetch_add(1, Ordering::Relaxed);
+                            let reg_guard_count = Arc::clone(&active_regs);
                             // 派發至獨立短生命執行緒回報 /register，避免阻塞 UDP 監聽迴圈導致 stop() 卡死
                             let protocol = peer.protocol.clone();
                             let ip = peer.ip.clone();
                             let port = peer.port;
-                            let _ = thread::Builder::new()
+                            let spawned = thread::Builder::new()
                                 .name("localsend-reg".to_string())
                                 .spawn(move || {
+                                    struct RegGuard(Arc<std::sync::atomic::AtomicUsize>);
+                                    impl Drop for RegGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    let _guard = RegGuard(reg_guard_count);
                                     let _ = send_http_request(
                                         &protocol,
                                         &ip,
@@ -673,6 +815,9 @@ fn run_udp_multicast_listener(running: Arc<AtomicBool>, shared: Arc<Mutex<LocalS
                                         body.as_bytes(),
                                     );
                                 });
+                            if spawned.is_err() {
+                                active_regs.fetch_sub(1, Ordering::Relaxed);
+                            }
                         }
                     }
                 }
@@ -702,7 +847,15 @@ fn run_udp_announce_loop(running: Arc<AtomicBool>, shared: Arc<Mutex<LocalSendSh
                     true,
                 )
                 .to_string();
-                let _ = sock.send_to(payload.as_bytes(), target);
+                let ifaces = list_local_rfc1918_ipv4s();
+                if ifaces.is_empty() {
+                    let _ = sock.send_to(payload.as_bytes(), target);
+                } else {
+                    for iface in ifaces {
+                        set_multicast_interface(&sock, iface);
+                        let _ = sock.send_to(payload.as_bytes(), target);
+                    }
+                }
 
                 // 清理逾 30 分鐘的過期接收會話
                 let now = Instant::now();
@@ -718,17 +871,20 @@ fn run_udp_announce_loop(running: Arc<AtomicBool>, shared: Arc<Mutex<LocalSendSh
 
 /// 解析 LocalSend 裝置廣播／註冊 JSON 並寫入線上裝置表
 pub fn parse_peer_json(json_text: &str, remote_ip: &str, local_fp: &str) -> Option<(LanPeer, bool)> {
+    let ip_parsed: std::net::IpAddr = remote_ip.parse().ok()?;
+    if !is_rfc1918_or_loopback(ip_parsed) {
+        return None;
+    }
     let v: Value = serde_json::from_str(json_text).ok()?;
     let fp = v.get("fingerprint")?.as_str()?.trim().to_string();
     let alias = v.get("alias")?.as_str()?.trim().to_string();
     if fp.is_empty() || alias.is_empty() || fp.eq_ignore_ascii_case(local_fp) {
         return None;
     }
-    let port = v
-        .get("port")
-        .and_then(|p| p.as_u64())
-        .map(|p| p as u16)
-        .unwrap_or(LOCALSEND_DEFAULT_PORT);
+    let port = match v.get("port").and_then(|p| p.as_u64()) {
+        Some(p) => u16::try_from(p).ok().filter(|&n| n > 0)?,
+        None => LOCALSEND_DEFAULT_PORT,
+    };
     let protocol = match v.get("protocol").and_then(|s| s.as_str()) {
         Some(p) if p.eq_ignore_ascii_case("http") => "http".to_string(),
         _ => "https".to_string(),
@@ -1150,6 +1306,21 @@ pub(crate) fn decode_chunked_to_writer<R: Read, W: Write>(
         buf.drain(..line_end + 2);
 
         if chunk_size == 0 {
+            // 依 RFC 9112 消耗結尾空行或 optional trailer headers，避免關閉 socket 時觸發 TCP RST
+            let mut consumed = 0usize;
+            while consumed < 4096 {
+                if buf.starts_with(b"\r\n") {
+                    break;
+                }
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let _ = pos;
+                    break;
+                }
+                match read_more(stream, &mut buf, &mut tmp) {
+                    Ok(true) => consumed = buf.len(),
+                    Ok(false) | Err(_) => break,
+                }
+            }
             break;
         }
 
@@ -1224,12 +1395,13 @@ fn handle_upload(
     let file_id = query.get("fileId").cloned().unwrap_or_default();
     let file_token = query.get("token").cloned().unwrap_or_default();
 
-    let (sender_alias, desc, receive_dir, convert_heic) = {
+    let (sender_alias, desc, base_receive_dir, convert_heic, auto_classify) = {
         let Ok(mut guard) = shared.lock() else {
             return write_http_json(stream, "500 Internal Server Error", r#"{"message":"Lock"}"#);
         };
         let receive_dir = guard.receive_dir.clone();
         let convert_heic = guard.convert_heic_to_jpg;
+        let auto_classify = guard.auto_classify_by_ext;
         let Some(sess) = guard.sessions.get_mut(&session_id) else {
             return write_http_json(stream, "403 Forbidden", r#"{"message":"Invalid session"}"#);
         };
@@ -1249,8 +1421,9 @@ fn handle_upload(
         }
         // 鎖內立即標記接收中，消除並行重複上傳的 TOCTOU 競態
         desc.receiving = true;
-        (sender_alias, desc.clone(), receive_dir, convert_heic)
+        (sender_alias, desc.clone(), receive_dir, convert_heic, auto_classify)
     };
+    let receive_dir = super::resolve_classified_dir(&base_receive_dir, &desc.file_name, auto_classify);
 
     let mut recv_guard = ReceivingGuard {
         shared,
@@ -1259,16 +1432,81 @@ fn handle_upload(
         active: true,
     };
 
-    let _ = fs::create_dir_all(&receive_dir);
-    let dest_path = build_unique_incoming_path(&receive_dir, &desc.file_name);
-    let mut file = match File::create(&dest_path) {
-        Ok(f) => f,
-        Err(e) => return Err(e),
+    let is_text_message = is_localsend_text_type(&desc.file_type, &desc.file_name, desc.preview.is_some())
+        && (desc.preview.is_some() || desc.file_name.eq_ignore_ascii_case("message.txt"));
+    let upload_limit = if is_text_message {
+        MAX_LOCALSEND_TEXT_BYTES
+    } else {
+        MAX_LOCALSEND_UPLOAD_BYTES
     };
+    if desc.size > upload_limit || (!is_chunked && content_len > upload_limit) {
+        return write_http_json(
+            stream,
+            "413 Payload Too Large",
+            r#"{"message":"File exceeds maximum allowed size"}"#,
+        );
+    }
+    if !is_chunked && content_len > 0 && desc.size > 0 && content_len != desc.size {
+        return write_http_json(
+            stream,
+            "400 Bad Request",
+            r#"{"message":"Content-Length does not match declared file size"}"#,
+        );
+    }
 
+    let _ = fs::create_dir_all(&receive_dir);
+    let (dest_path, mut file) = create_unique_incoming_file(&receive_dir, &desc.file_name)?;
+
+    struct BoundedFileWriter<'a> {
+        file: &'a mut File,
+        written: u64,
+        limit: u64,
+        exceeded: bool,
+    }
+    impl<'a> Write for BoundedFileWriter<'a> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let next = self.written.saturating_add(data.len() as u64);
+            if next > self.limit {
+                self.exceeded = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "上傳超過大小上限",
+                ));
+            }
+            let n = self.file.write(data)?;
+            self.written += n as u64;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    let mut exceeded_limit = false;
+    let mut written_total = 0u64;
     let transfer_ok: Result<(), ()> = if is_chunked {
-        match decode_chunked_to_writer(stream, leftover, &mut file) {
-            Ok(_) => Ok(()),
+        let cap = if desc.size > 0 {
+            desc.size.min(upload_limit)
+        } else {
+            upload_limit
+        };
+        let mut bounded = BoundedFileWriter {
+            file: &mut file,
+            written: 0,
+            limit: cap,
+            exceeded: false,
+        };
+        let res = decode_chunked_to_writer(stream, leftover, &mut bounded);
+        exceeded_limit = bounded.exceeded;
+        match res {
+            Ok(n) => {
+                written_total = n;
+                if desc.size > 0 && n != desc.size {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            }
             Err(_) => Err(()),
         }
     } else {
@@ -1307,7 +1545,8 @@ fn handle_upload(
             }
         }
 
-        if io_ok && (expected == 0 || written >= expected) {
+        written_total = written;
+        if io_ok && (expected == 0 || written == expected) && (desc.size == 0 || written == desc.size) {
             Ok(())
         } else {
             Err(())
@@ -1318,8 +1557,15 @@ fn handle_upload(
     drop(file);
 
     if !flush_ok {
-        // 傳輸不完整或解碼失敗：立即刪除殘檔，不標記 received、不推送收件事件
+        // 傳輸不完整、超過上限或解碼失敗：立即刪除殘檔，不標記 received、不推送收件事件
         let _ = fs::remove_file(&dest_path);
+        if exceeded_limit {
+            return write_http_json(
+                stream,
+                "413 Payload Too Large",
+                r#"{"message":"Upload exceeds maximum allowed size"}"#,
+            );
+        }
         return write_http_json(
             stream,
             "400 Bad Request",
@@ -1328,12 +1574,14 @@ fn handle_upload(
     }
 
     // 若為 LocalSend 純文字訊息（帶 preview 或 message.txt），直接讀取文字交由剪貼簿自動複製
-    let is_text_message = is_localsend_text_type(&desc.file_type, &desc.file_name, desc.preview.is_some())
-        && (desc.preview.is_some() || desc.file_name.eq_ignore_ascii_case("message.txt"));
     let received_item = if is_text_message {
-        let text = fs::read_to_string(&dest_path)
-            .ok()
-            .unwrap_or_else(|| desc.preview.clone().unwrap_or_default());
+        let text = if written_total <= MAX_LOCALSEND_TEXT_BYTES {
+            fs::read_to_string(&dest_path)
+                .ok()
+                .unwrap_or_else(|| desc.preview.clone().unwrap_or_default())
+        } else {
+            desc.preview.clone().unwrap_or_default()
+        };
         let _ = fs::remove_file(&dest_path);
         LanReceivedItem {
             sender: sender_alias,
@@ -1582,6 +1830,9 @@ fn send_http_file_stream(
             {
                 break;
             }
+            if resp_bytes.len().saturating_add(read as usize) > MAX_HTTP_RESPONSE_BYTES {
+                break;
+            }
             resp_bytes.extend_from_slice(&chunk[..read as usize]);
         }
 
@@ -1726,6 +1977,9 @@ fn send_http_request(
                 .is_err()
                 || read == 0
             {
+                break;
+            }
+            if resp_bytes.len().saturating_add(read as usize) > MAX_HTTP_RESPONSE_BYTES {
                 break;
             }
             resp_bytes.extend_from_slice(&chunk[..read as usize]);
@@ -1908,6 +2162,11 @@ mod tests {
 
         // 自己的指紋必須略過
         assert!(parse_peer_json(raw, "192.168.1.99", "abc123").is_none());
+
+        // 拒絕 port 0 或非私有區網位址
+        let bad_port = r#"{"alias":"Bad","fingerprint":"fp2","port":0,"protocol":"http"}"#;
+        assert!(parse_peer_json(bad_port, "192.168.1.99", "local_fp").is_none());
+        assert!(parse_peer_json(raw, "8.8.8.8", "local_fp").is_none());
     }
 
     #[test]

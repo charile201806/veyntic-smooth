@@ -1,7 +1,46 @@
-# Veyntic v3.8.1 發行說明
+# Veyntic v3.9.0 發行說明
 
-**版本**：`v3.8.1`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
+**版本**：`v3.9.0`（基於開源專案 [`fursonek/smooth`](https://github.com/fursonek/smooth) 深度擴充）  
 **授權條款**：GNU General Public License v3.0（完整修改後原始碼：[`charile201806/veyntic-smooth`](https://github.com/charile201806/veyntic-smooth)）
+
+---
+
+## v3.9.0 全方位 38 項桌面效率與系統擴充功能大升級
+
+### 1. 補齊 3 處核心接線與清零全部編譯警告
+- **即時字幕動態樣式即時生效（`overlay.rs`）**：調整字級（16～36px）、底色透明度（80～245）與原文顯示開關後，立即重繪懸浮字幕視窗。
+- **即時字幕雙軌麥克風混音（`audio.rs`）**：支援可選開啟 `eCapture` 麥克風採集與軟限幅混音（失敗自動降級純系統 loopback）。
+- **螢幕拓撲自動切換配置檔（`app.rs::rebuild()`）**：外接／拔除螢幕時自動依綁定套用單螢幕或多螢幕工作列配置檔（含防重入保護）。
+- **清理全部 `dead_code` 警告**：為 `ClearTransferHistory`、`SaveProfileNow`、`UndoSnap`、`RestoreLayout`、`ShelfSendAllToTransfer` 與 `transfer_available_ips` 補齊真實 UI 入口。
+
+### 2. 生產力、AI、待辦與台灣在地化
+- **#1 剪貼簿 AI 摘要／翻譯**：複用 DPAPI Gemini API Key 與 HTTPS WinHTTP `x-goog-api-key` 標頭，一鍵背景處理並回傳剪貼簿。
+- **#4 指令面板自然語言定時提醒**：支援 `10m 關火`、`15分 開會`、`1.5h 喝水` 等語法（5 秒～24 小時）。
+- **#5 待辦事項重複週期與子任務**：支援 `@每日/@每週/@每月` 與 `標題 / 子項1; 子項2`，勾選完成自動推進下一期（向下相容 `todos.json`）。
+- **#6 工作階段時間軸日誌**：被動記錄完成待辦與計時器，支援一鍵匯出今日 Markdown 回顧。
+- **#7 會議前 3 分鐘自動提醒**、**#8 短時間連續複製智慧合併清單**、**#9 檔案暫存架批量重命名＋防覆蓋＋單次撤銷**。
+- **#48 台灣農曆／節日／紀念日倒數膠囊**：內建 2025～2050 離線農曆換算與春節／端午／中秋／國慶／自訂紀念日倒數。
+
+### 3. 視窗、簡報、音訊與浮動工具
+- **#3 離線螢幕 OCR 表格偵測轉 Markdown / CSV**（依 `OcrWord` 座標聚類，CSV 防公式注入）。
+- **#13 Boss Key 一鍵隱身／還原（`Ctrl+Alt+B`）**（納入 `emergency_restore()` 崩潰退出必還原）。
+- **#14 跨螢幕滑鼠指標瞬間置中跳躍（`Ctrl+Alt+J`）**、**#16 新開 App 自動指派副螢幕**、**#19 寬螢幕三分／五分版面（25/50/25、40/60、左/右 2/3）**。
+- **#21 迷你專輯封面懸浮角標**、**#22 音訊輸出裝置一鍵輪替（喇叭⇄耳機）**、**#23 麥克風靜音紅點浮窗與全域快捷鍵（`Ctrl+Shift+M`）**、**#25 簡報倒數計時浮動角標**。
+- **#26 簡報聚光燈遮罩（Spotlight Cursor）**、**#27 螢幕畫筆標註模式（Screen Annotate）**、**#28 純 Rust 白噪音／專注環境音生成器（粉紅／深棕／雨聲）**。
+
+### 4. 快傳、網路、個人化與備份
+- **#30 藍牙耳機電量 ≤20% 主動膠囊提醒**、**#31 快傳收檔依副檔名自動分類子資料夾**、**#32 Web Drop 跟隨手機深淺色＋PWA Manifest/SVG Icon**。
+- **#33 LocalSend 常用裝置釘選置頂與自訂別名**、**#34 傳輸完成可選提示音效**、**#36 檔案 SHA-256 校驗與自動比對剪貼簿預期雜湊**。
+- **#37 本機圖片漸進壓縮至指定 KB 與 3×3 九宮格切圖**、**#38 文字／網址離線 QR Code 置頂浮窗**。
+- **#39 網路斷線／恢復邊緣提示**、**#40 區網延遲測速與按需公網 IP 查詢**。
+- **#41 主題配色 JSON 匯出／匯入**、**#42 依時間自動切換深淺色主題**、**#43 低電量（<20%）自動降耗模式**、**#45 自訂工作列膠囊左側徽章圖示**。
+- **#46 設定變更即時復原（Undo）堆疊**、**#47 診斷頁顯示啟動耗時與記憶體佔用**、**#49 插拔電源提示智慧省電模式**、**#50 一鍵打包備份 `veyntic-backup.json`（嚴格排除 `secrets.bin` 金鑰）**。
+
+### 5. 深度 BUG 掃描修復
+- 修復會議前 3 分鐘提醒秒／分鐘單位錯位（`ev.start - st.now`）。
+- 將 `RunLatencyCheck`、`FetchPublicIpOnce`、`StashAiAssist`、`StartScreenAnnotate`、`ScreenOcrTableCapture`、`ComputeFileHash`、`QuickImageCompressKb`、`QuickImageGrid3x3` 全數移至背景非同步執行緒，徹底消除 UI 阻塞。
+- 修復 `poll_ext()` 收到檔案時漏播提示音效、`ToggleTimerCorner` 無計時器時自動啟動 5 分鐘倒數、`mini_widgets.rs` `HTCAPTION` 拖曳吞掉點擊切換回呼。
+- 修正 `secret_guard.rs` 單元測試樣本字串組裝方式，順利通過 `Check-Privacy.ps1` 零風險檢查。
 
 ---
 

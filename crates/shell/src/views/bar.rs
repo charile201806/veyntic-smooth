@@ -710,11 +710,25 @@ fn pill(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     match st.pill() {
         Pill::Idle => {
-            f.gap(18.0);
-            f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
+            f.gap(16.0);
+            if st.ext.custom_pill_badge_path.is_some() {
+                f.add(18.0, |ui, r| {
+                    if let Some(bmp) = ui.st.icon("custom:pill_badge") {
+                        ui.p.image(&bmp, r.center(18.0, 18.0), 5.0, 1.0);
+                    } else {
+                        ui.p.circle(r.cx(), r.cy(), 3.5, c.accent);
+                    }
+                });
+            } else {
+                f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
+            }
             f.gap(9.0);
             f.text(&greeting(st), 13.5, 600, c.text);
-            f.gap(20.0);
+            if st.ext.tw_holiday_capsule_enabled && !st.ext.tw_holiday_label.is_empty() {
+                f.gap(8.0);
+                f.text(&format!("· {}", st.ext.tw_holiday_label), 11.5, 400, c.dim);
+            }
+            f.gap(18.0);
         }
         Pill::Agents => {
             let list = st.busy_agents();

@@ -77,6 +77,7 @@ pub enum Ev {
 pub enum Call {
     Show = 1,
     Quit = 2,
+    SendFile = 3,
 }
 
 /// A turn of the wheel, or two fingers on a touchpad.

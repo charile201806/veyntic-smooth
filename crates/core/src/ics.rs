@@ -23,12 +23,15 @@ pub struct Event {
     pub start: i64,
     pub end: i64,
     pub all_day: bool,
+    /// 偵測到的線上會議連結（僅 https:// 的 Google Meet / Zoom / Teams / Webex）。
+    pub meeting_url: Option<String>,
 }
 
 #[derive(Default, Clone)]
 struct Raw<'a> {
     title: String,
     place: String,
+    meeting_url: Option<String>,
     /// By the clocks of its zone, as is everything with one. The other times are local seconds.
     start: Option<(i64, bool, Option<&'a Zone>)>,
     end: Option<(i64, Option<&'a Zone>)>,
@@ -259,7 +262,19 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
         let Some(r) = cur.as_mut().filter(|_| nested == 0) else { continue };
         match name.as_str() {
             "SUMMARY" => r.title = unescape(val).chars().take(TITLE).collect(),
-            "LOCATION" => r.place = unescape(val).chars().take(PLACE).collect(),
+            "LOCATION" => {
+                let p = unescape(val);
+                if r.meeting_url.is_none() {
+                    r.meeting_url = extract_meeting_url(&p);
+                }
+                r.place = p.chars().take(PLACE).collect();
+            }
+            "DESCRIPTION" | "URL" | "X-GOOGLE-CONFERENCE" => {
+                if r.meeting_url.is_none() {
+                    let text = unescape(val);
+                    r.meeting_url = extract_meeting_url(&text);
+                }
+            }
             "DTSTART" => r.start = read(params, val),
             "DTEND" => r.end = read(params, val).map(|(t, _, zone)| (t, zone)),
             "DURATION" => r.length = length(val),
@@ -323,11 +338,36 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
         .into_iter()
         .map(|(start, at, end)| {
             let r = &raws[at];
-            Event { title: r.title.clone(), place: r.place.clone(), start, end, all_day: r.start.is_some_and(|x| x.1) }
+            Event { title: r.title.clone(), place: r.place.clone(), start, end, all_day: r.start.is_some_and(|x| x.1), meeting_url: r.meeting_url.clone() }
         })
         .collect();
     out.sort_by(|a, b| (a.start, &a.title).cmp(&(b.start, &b.title)));
     out
+}
+
+/// 從行事曆地點／說明／URL 文字中擷取合法的 HTTPS 線上會議連結（Meet / Zoom / Teams / Webex）。
+pub fn extract_meeting_url(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(pos) = rest.find("https://") {
+        let candidate = &rest[pos..];
+        let end = candidate
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}'))
+            .unwrap_or(candidate.len());
+        let url = candidate[..end].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'));
+        let lower = url.to_ascii_lowercase();
+        let host = lower.strip_prefix("https://").unwrap_or("");
+        let host = host.split('/').next().unwrap_or("");
+        let is_meet = host == "meet.google.com" && url.len() > "https://meet.google.com/".len();
+        let is_zoom = (host == "zoom.us" || host.ends_with(".zoom.us")) && lower.contains("/j/");
+        let is_teams = host == "teams.microsoft.com" && lower.contains("/l/meetup-join/");
+        let is_webex = host == "webex.com" || host.ends_with(".webex.com");
+        if is_meet || is_zoom || is_teams || is_webex {
+            return Some(url.to_string());
+        }
+        let advance = pos + "https://".len();
+        rest = &rest[advance..];
+    }
+    None
 }
 
 /// The times are by the clocks the rule goes by, and `to_local` turns UTC seconds into those.
@@ -791,5 +831,18 @@ mod tests {
         assert_eq!(days("20260518", "BYDAY=20MO"), ["2026-05-18", "2027-05-17", "2028-05-15"], "the 20th Monday");
         assert_eq!(days("20260213", "BYDAY=FR;BYMONTHDAY=13"), ["2026-02-13", "2026-03-13", "2026-11-13"]);
         assert_eq!(days("20260105", ""), ["2026-01-05", "2027-01-05", "2028-01-05"]);
+    }
+    #[test]
+    fn extracts_meeting_urls_from_events() {
+        assert_eq!(
+            extract_meeting_url("Join here: https://meet.google.com/abc-defg-hij, thanks!"),
+            Some("https://meet.google.com/abc-defg-hij".into())
+        );
+        assert_eq!(
+            extract_meeting_url("Zoom https://us02web.zoom.us/j/123456789?pwd=xyz)"),
+            Some("https://us02web.zoom.us/j/123456789?pwd=xyz".into())
+        );
+        assert_eq!(extract_meeting_url("http://meet.google.com/abc-defg-hij"), None);
+        assert_eq!(extract_meeting_url("https://example.com/hello"), None);
     }
 }

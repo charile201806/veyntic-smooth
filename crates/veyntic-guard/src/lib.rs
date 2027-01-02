@@ -11,11 +11,137 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
-    PROCESS_SYNCHRONIZE,
+use std::ffi::c_void;
+use std::mem::size_of;
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_DEFAULT,
 };
+use windows::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject,
+    CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
+use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_SETSTATE, APPBARDATA};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetPropW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    RemovePropW, SetLayeredWindowAttributes, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, LWA_ALPHA,
+    SW_SHOW, WS_EX_LAYERED,
+};
+use windows_core::{w, BOOL, PCWSTR, PWSTR};
+
+const SMOOTH_CLEAR_PROP: PCWSTR = w!("Smooth.Clear");
+const WAS_PLAIN: isize = 1;
+
+fn is_explorer_hwnd(hwnd: HWND) -> bool {
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+        path.ends_with("\\explorer.exe")
+    }
+}
+
+/// 緊急還原 Windows 原生工作列（嚴格過濾僅處理 `explorer.exe` 所屬工作列，並僅在 `was == WAS_PLAIN` 時移除 `WS_EX_LAYERED`）。
+pub fn restore_native_windows_taskbar() {
+    struct TrayCollector {
+        bars: Vec<(HWND, bool)>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let collector = &mut *(lparam.0 as *mut TrayCollector);
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut buf);
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd") && is_explorer_hwnd(hwnd)
+            {
+                collector.bars.push((hwnd, cls == "Shell_TrayWnd"));
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut collector = TrayCollector { bars: Vec::new() };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut collector as *mut TrayCollector as isize),
+        );
+
+        let uncloak = BOOL(0);
+        let default_border: u32 = DWMWA_COLOR_DEFAULT;
+        let mut primary_tray: Option<HWND> = None;
+
+        for (hwnd, is_primary) in collector.bars {
+            if hwnd.is_invalid() {
+                continue;
+            }
+            if is_primary && primary_tray.is_none() {
+                primary_tray = Some(hwnd);
+            }
+
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&default_border as *const u32).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                (&uncloak as *const BOOL).cast::<c_void>(),
+                size_of::<BOOL>() as u32,
+            );
+
+            let was = GetPropW(hwnd, SMOOTH_CLEAR_PROP).0 as isize;
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if was != 0 && (ex_style & WS_EX_LAYERED.0 as isize) != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                if was == WAS_PLAIN {
+                    SetWindowLongPtrW(
+                        hwnd,
+                        GWL_EXSTYLE,
+                        ex_style & !(WS_EX_LAYERED.0 as isize),
+                    );
+                }
+            }
+            if was != 0 {
+                let _ = RemovePropW(hwnd, SMOOTH_CLEAR_PROP);
+            }
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+
+        if let Some(tray) = primary_tray {
+            let mut abd = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: tray,
+                lParam: LPARAM(0),
+                ..Default::default()
+            };
+            SHAppBarMessage(ABM_SETSTATE, &mut abd);
+        }
+    }
+}
 
 /// 升級與備份時絕不覆蓋或搬移的受保護資料夾名稱（小寫比對）
 const PROTECTED_DIRS: &[&str] = &[
@@ -286,7 +412,7 @@ pub fn execute_upgrade(plan: &UpgradePlan) -> Result<Option<u32>, String> {
         let new_pid = child.id();
 
         if plan.target_arch == "v3" && plan.health_check_secs > 0 {
-            let _ = monitor_v3_health(
+            monitor_v3_health(
                 new_pid,
                 plan.health_check_secs,
                 &RollbackPlan {
@@ -298,7 +424,7 @@ pub fn execute_upgrade(plan: &UpgradePlan) -> Result<Option<u32>, String> {
                     restore_settings: false,
                     launch_after: true,
                 },
-            );
+            )?;
         }
         return Ok(Some(new_pid));
     }
@@ -306,11 +432,13 @@ pub fn execute_upgrade(plan: &UpgradePlan) -> Result<Option<u32>, String> {
     Ok(None)
 }
 
-/// 執行回退：從 backup/v2 還原執行檔，選擇性還原 settings.v2.bak.json，重設 boot_state 並啟動 v2
+/// 執行回退：等待舊行程退出後還原原生工作列、還原備份執行檔，並依備份來源寫入正確 `boot_state.arch`
 pub fn execute_rollback(plan: &RollbackPlan) -> Result<Option<u32>, String> {
     if let Some(pid) = plan.wait_pid {
         wait_for_process_exit(pid, 15_000);
     }
+    // 在舊行程已退出後再還原 Explorer 原生工作列，避免誤抓 Veyntic 自身偽 Shell_TrayWnd
+    restore_native_windows_taskbar();
 
     let backup_exe = plan.backup_v2_dir.join(&plan.exe_name);
     if !backup_exe.exists() {
@@ -330,8 +458,13 @@ pub fn execute_rollback(plan: &RollbackPlan) -> Result<Option<u32>, String> {
         }
     }
 
+    let is_v3_prev = plan
+        .backup_v2_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("v3-prev"));
     let rolled_state = BootState {
-        arch: "v2".to_string(),
+        arch: if is_v3_prev { "v3" } else { "v2" }.to_string(),
         version: "rollback".to_string(),
         crash_count: 0,
         pending_health_check: false,
@@ -351,18 +484,37 @@ pub fn execute_rollback(plan: &RollbackPlan) -> Result<Option<u32>, String> {
     Ok(None)
 }
 
-/// 等待指定行程至多 `health_secs` 秒，回傳該行程是否在期限內提早閃退（`true` = 提早退出）。
-fn wait_and_check_early_exit(pid: u32, health_secs: u64) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlyExitState {
+    Survived,
+    CleanExit,
+    CrashedEarly,
+}
+
+/// 依行程結束碼判定早期退出狀態：exit code == 0 視為正常退出，絕不當成閃退誤觸自動降版。
+pub fn classify_exit_code(exit_code: u32) -> EarlyExitState {
+    if exit_code == 0 {
+        EarlyExitState::CleanExit
+    } else {
+        EarlyExitState::CrashedEarly
+    }
+}
+
+/// 等待指定行程至多 `health_secs` 秒，回傳早期退出狀態。
+fn wait_and_check_early_exit(pid: u32, health_secs: u64) -> EarlyExitState {
     if pid == 0 {
-        return true;
+        return EarlyExitState::CrashedEarly;
     }
     let deadline = Instant::now() + Duration::from_secs(health_secs);
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
-            // 無法開啟剛啟動子行程的同步控制代碼，表示行程已於開啟前即刻閃退結束
-            return true;
+        let Ok(handle) = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) else {
+            return EarlyExitState::CrashedEarly;
         };
-        let mut crashed_early = false;
+        let mut exit_state = EarlyExitState::Survived;
         while Instant::now() < deadline {
             let rem = deadline
                 .saturating_duration_since(Instant::now())
@@ -370,18 +522,23 @@ fn wait_and_check_early_exit(pid: u32, health_secs: u64) -> bool {
                 .min(500) as u32;
             let wait_res = WaitForSingleObject(handle, rem);
             if wait_res == WAIT_OBJECT_0 {
-                crashed_early = true;
+                let mut code: u32 = 1;
+                if GetExitCodeProcess(handle, &mut code).is_ok() {
+                    exit_state = classify_exit_code(code);
+                } else {
+                    exit_state = EarlyExitState::CrashedEarly;
+                }
                 break;
             }
         }
         let _ = CloseHandle(handle);
-        crashed_early
+        exit_state
     }
 }
 
 /// 監控 v3 啟動後是否穩定存活達 `health_secs` 秒；
-/// 若於期限內提早閃退，自動於 Watchdog 內重試啟動最多 `MAX_CRASH_BEFORE_ROLLBACK`（3）次並累計 `crash_count`，
-/// 連續 3 次均在期限內閃退時立刻觸發自動回滾。
+/// 若於期限內正常結束（exit code 0），立即視為成功結束不強制重啟或回滾；
+/// 若非零結束碼提早閃退，累計至 3 次立即觸發自動回滾並還原原生工作列。
 pub fn monitor_v3_health(
     pid: u32,
     health_secs: u64,
@@ -390,9 +547,9 @@ pub fn monitor_v3_health(
     let mut current_pid = Some(pid);
 
     loop {
-        let crashed_early = match current_pid {
+        let outcome = match current_pid {
             Some(watch_pid) => wait_and_check_early_exit(watch_pid, health_secs),
-            None => true,
+            None => EarlyExitState::CrashedEarly,
         };
 
         let mut state = load_boot_state(&rollback_plan.data_root).unwrap_or(BootState {
@@ -402,11 +559,14 @@ pub fn monitor_v3_health(
             pending_health_check: true,
         });
 
-        if !crashed_early {
-            state.crash_count = 0;
-            state.pending_health_check = false;
-            save_boot_state(&rollback_plan.data_root, &state)?;
-            return Ok(true);
+        match outcome {
+            EarlyExitState::Survived | EarlyExitState::CleanExit => {
+                state.crash_count = 0;
+                state.pending_health_check = false;
+                save_boot_state(&rollback_plan.data_root, &state)?;
+                return Ok(true);
+            }
+            EarlyExitState::CrashedEarly => {}
         }
 
         // 提早閃退：累計崩潰次數並立即落盤
@@ -695,6 +855,15 @@ mod tests {
             fs::read(target.join("Veyntic.exe")).unwrap(),
             b"V3_PREV_SAFE"
         );
+        let rolled = load_boot_state(&data_root).unwrap();
+        assert_eq!(rolled.arch, "v3");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clean_exit_code_zero_is_not_classified_as_crash() {
+        assert_eq!(classify_exit_code(0), EarlyExitState::CleanExit);
+        assert_eq!(classify_exit_code(1), EarlyExitState::CrashedEarly);
+        assert_eq!(classify_exit_code(0xC000_0005), EarlyExitState::CrashedEarly);
     }
 }

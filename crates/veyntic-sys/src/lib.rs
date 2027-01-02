@@ -6,11 +6,29 @@
 //! - `toast_suppress`：非破壞性隱藏 Windows 原生右下角通知橫幅（絕不修改 `ToastEnabled`）
 //! - `ai_quota`：合法本機 Antigravity 額度設定與快速手動校準模組
 
+pub mod ai_assist;
 pub mod ai_quota;
+pub mod ambient_sound;
+pub mod awake;
+pub mod backup;
+pub mod batch_rename;
 pub mod config;
+pub mod context_menu;
+pub mod diagnostics;
+pub mod inbox;
+pub mod mini_widgets;
+pub mod ocr;
 pub mod power;
+pub mod presenter_tools;
+pub mod profiles;
+pub mod region_capture;
+pub mod screen_pin;
+pub mod secret_guard;
+pub mod sticky_notes;
 pub mod toast_suppress;
 pub mod updater;
+pub mod window_layout;
 pub mod window_rules;
+pub mod worklog;
 
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");

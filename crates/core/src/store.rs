@@ -208,12 +208,122 @@ impl KeptTimer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoRepeat {
+    #[default]
+    None,
+    Daily,
+    Weekly,
+    Monthly,
+}
+
+impl TodoRepeat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Daily => "每日",
+            Self::Weekly => "每週",
+            Self::Monthly => "每月",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::None => Self::Daily,
+            Self::Daily => Self::Weekly,
+            Self::Weekly => Self::Monthly,
+            Self::Monthly => Self::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubTask {
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Todo {
     pub text: String,
     #[serde(default)]
     pub done: bool,
     pub day: Date,
+    #[serde(default)]
+    pub repeat: TodoRepeat,
+    #[serde(default)]
+    pub subtasks: Vec<SubTask>,
+}
+
+/// 解析待辦輸入：支援 `@每日/@daily`、`@每週/@weekly`、`@每月/@monthly` 與 `標題 / 子項1; 子項2`。
+pub fn parse_todo_input(raw: &str, day: Date) -> Todo {
+    let mut repeat = TodoRepeat::None;
+    let mut cleaned = raw.trim().to_string();
+    for (tag, rep) in [
+        ("@每日", TodoRepeat::Daily),
+        ("@daily", TodoRepeat::Daily),
+        ("@每週", TodoRepeat::Weekly),
+        ("@每周", TodoRepeat::Weekly),
+        ("@weekly", TodoRepeat::Weekly),
+        ("@每月", TodoRepeat::Monthly),
+        ("@monthly", TodoRepeat::Monthly),
+    ] {
+        if let Some(pos) = cleaned.to_ascii_lowercase().find(&tag.to_ascii_lowercase()) {
+            let end = pos + tag.len();
+            if cleaned.is_char_boundary(pos) && cleaned.is_char_boundary(end) {
+                repeat = rep;
+                cleaned.replace_range(pos..end, "");
+                break;
+            }
+        }
+    }
+    let (title_part, sub_part) = if let Some((h, t)) = cleaned.split_once(" / ") {
+        (h.trim(), Some(t))
+    } else if let Some((h, t)) = cleaned.split_once('/') {
+        // 避免誤切一般日期或網址
+        if t.contains(';') || t.contains('；') {
+            (h.trim(), Some(t))
+        } else {
+            (cleaned.trim(), None)
+        }
+    } else {
+        (cleaned.trim(), None)
+    };
+    let subtasks = sub_part
+        .map(|s| {
+            s.split([';', '；'])
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(|x| SubTask { text: x.to_string(), done: false })
+                .collect()
+        })
+        .unwrap_or_default();
+    Todo {
+        text: title_part.to_string(),
+        done: false,
+        day,
+        repeat,
+        subtasks,
+    }
+}
+
+/// 依重複週期產生下一期尚未完成的待辦（並重置所有子任務勾選狀態）。
+pub fn next_repeat_todo(t: &Todo) -> Option<Todo> {
+    let delta = match t.repeat {
+        TodoRepeat::None => return None,
+        TodoRepeat::Daily => 1,
+        TodoRepeat::Weekly => 7,
+        TodoRepeat::Monthly => 30,
+    };
+    Some(Todo {
+        text: t.text.clone(),
+        done: false,
+        day: t.day.add(delta),
+        repeat: t.repeat,
+        subtasks: t.subtasks.iter().map(|s| SubTask { text: s.text.clone(), done: false }).collect(),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -310,7 +420,7 @@ mod tests {
         std::fs::write(&p, "{oops").unwrap();
         let v: Vec<Todo> = load(&p);
         assert!(v.is_empty() && p.with_extension("bad").exists());
-        save(&p, &vec![Todo { text: "x".into(), done: true, day: Date::new(2026, 1, 2) }]).unwrap();
+        save(&p, &vec![Todo { text: "x".into(), done: true, day: Date::new(2026, 1, 2), repeat: TodoRepeat::None, subtasks: vec![] }]).unwrap();
         assert_eq!(load::<Vec<Todo>>(&p).len(), 1);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("bad"));
@@ -432,5 +542,20 @@ mod tests {
         s.add(d, "Edge", 60);
         assert_eq!((s.total(d), s.top(d, 1)), (210, vec![("Edge".into(), 120)]));
         assert_eq!(s.days.len(), 1);
+    }
+    #[test]
+    fn parses_repeat_todo_and_subtasks_and_advances() {
+        let d = Date::new(2027, 1, 2);
+        let t = parse_todo_input("整理報表 @每週 / 匯出CSV; 校對金額; 寄給主管", d);
+        assert_eq!(t.text, "整理報表");
+        assert_eq!(t.repeat, TodoRepeat::Weekly);
+        assert_eq!(t.subtasks.len(), 3);
+        let next = next_repeat_todo(&t).unwrap();
+        assert_eq!(next.day, d.add(7));
+        assert!(!next.done);
+        assert!(next.subtasks.iter().all(|s| !s.done));
+        let plain = parse_todo_input("買牛奶", d);
+        assert_eq!(plain.repeat, TodoRepeat::None);
+        assert!(next_repeat_todo(&plain).is_none());
     }
 }

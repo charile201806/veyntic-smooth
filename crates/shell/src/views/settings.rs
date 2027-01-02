@@ -4,9 +4,7 @@ use super::welcome::mark;
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::config::*;
-use smooth_core::date::minutes;
 use smooth_core::i18n::{english, percent, plural, tr};
-use smooth_core::release::Version;
 use smooth_core::search::mentions;
 use smooth_core::tasks::Aside;
 use smooth_core::usage::seats;
@@ -35,6 +33,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
         Page::Veyntic => (g::LINK, "擴充與規則"),
+        Page::Help => (g::INFO, "說明與診斷"),
         Page::About => (g::INFO, tr("About")),
     }
 }
@@ -189,7 +188,10 @@ impl List<'_, '_, '_> {
     /// What to say about an island on the screen the settings are on: nothing, or that it has no room there.
     fn room(&mut self, i: Island) -> &'static str {
         let ui = &self.ui;
-        self.warn = self.lost.get_or_insert_with(|| crate::layout::no_room(ui.st, ui.p.shared(), ui.ctx)).contains(&i);
+        let factor = (ui.st.cfg.general.size as f32 / 100.0).max(0.5);
+        let mut bar_ctx = ui.ctx;
+        bar_ctx.w /= factor;
+        self.warn = self.lost.get_or_insert_with(|| crate::layout::no_room(ui.st, ui.p.shared(), bar_ctx)).contains(&i);
         if self.warn {
             tr("Not enough room on this screen")
         } else {
@@ -310,6 +312,7 @@ fn rows(l: &mut List, p: Page) {
         Page::Feeds => feeds(l),
         Page::Privacy => privacy(l),
         Page::Veyntic => veyntic(l),
+        Page::Help => help(l),
         Page::About => about(l),
     }
 }
@@ -367,6 +370,32 @@ fn look(l: &mut List) {
     l.toggle(tr("Colour from the album cover"), "", cfg.look.album_colour, |c| c.look.album_colour ^= true);
     if !st.look.animations {
         l.note(tr("Animation effects are switched off in Windows, so everything appears at once here too."));
+    }
+    let ext = &st.ext;
+    l.section("主題配色包與自訂膠囊徽章");
+    l.choose(
+        "主題配色匯出／匯入（JSON）",
+        "一鍵複製目前 Look 配色 JSON 或從剪貼簿套用分享配色",
+        &[
+            ("匯出 JSON".to_string(), false, Act::Ext(ExtAct::ExportThemeJson)),
+            ("匯入 JSON".to_string(), false, Act::Ext(ExtAct::ImportThemeJson)),
+        ],
+    );
+    l.choose(
+        "自訂工作列閒置膠囊左側徽章",
+        ext.custom_pill_badge_path.as_deref().unwrap_or("目前使用預設圓點（支援 PNG / ICO）"),
+        &[
+            ("選擇圖示".to_string(), false, Act::Ext(ExtAct::PickCustomPillBadge)),
+            ("恢復預設".to_string(), false, Act::Ext(ExtAct::ClearCustomPillBadge)),
+        ],
+    );
+    if ext.config_undo_count > 0 {
+        l.button(
+            "復原上一步設定變更",
+            &format!("記憶體保留最近 {} 筆快照", ext.config_undo_count),
+            "復原",
+            Act::Ext(ExtAct::UndoConfigChange),
+        );
     }
 }
 
@@ -970,24 +999,294 @@ fn veyntic(l: &mut List) {
         "切回 v2",
         Act::Ext(ExtAct::RollbackToV2),
     );
+
+    l.section("可選項開關（桌面中樞與手勢）");
+    l.switch(
+        "全域懸浮指令面板（Alt+Space）",
+        "隨時叫出置中液態玻璃指令面板，搜尋指令、App、算式換算與快速記筆記",
+        ext.command_palette_enabled,
+        Act::Ext(ExtAct::TogglePaletteEnabled),
+    );
+    l.switch(
+        "工作列滾輪調音量 / Shift+滾輪切歌",
+        "滑鼠停於工作列空白處時，滾輪直接微調音量 2%，按住 Shift 滾輪切換曲目",
+        ext.bar_wheel_volume_enabled,
+        Act::Ext(ExtAct::ToggleBarWheelVolume),
+    );
+    l.switch(
+        "螢幕四角熱區觸發",
+        "停留螢幕四角 250ms 觸發動作（左上指令面板、右上顯示桌面、左下剪貼簿、右下快傳）",
+        ext.hot_corners_enabled,
+        Act::Ext(ExtAct::ToggleHotCorners),
+    );
+
+    l.section("可選項開關（跨裝置快傳進階）");
+    l.switch(
+        "手機瀏覽器遠端遙控面板（Web Remote）",
+        "開啟後於手機 Web Drop 頁面顯示播放/音量/簡報/鎖定遙控鈕（預設關閉以確保安全）",
+        ext.web_remote_enabled,
+        Act::Ext(ExtAct::ToggleWebRemote),
+    );
+    l.switch(
+        "檔案總管右鍵「以 Veyntic 跨裝置快傳」",
+        "僅寫入目前使用者 HKCU 機碼，免管理員權限",
+        ext.explorer_context_menu_enabled,
+        Act::Ext(ExtAct::ToggleExplorerContextMenu),
+    );
+    l.switch(
+        "剪貼簿截圖快傳 PNG 壓縮",
+        "傳輸前最佳化壓縮截圖，節省頻寬",
+        ext.transfer_compress_clipboard_png,
+        Act::Ext(ExtAct::ToggleCompressClipboardPng),
+    );
+    let auto_lbl = match ext.transfer_auto_action {
+        1 => "自動開啟收檔夾",
+        2 => "自動複製檔案路徑",
+        _ => "無自動動作",
+    };
+    l.button(
+        "收檔後自動動作",
+        &format!("目前設定：{auto_lbl}"),
+        "切換",
+        Act::Ext(ExtAct::CycleTransferAutoAction),
+    );
+
+    l.section("可選項開關（剪貼簿安全與忽略清單）");
+    l.switch(
+        "剪貼簿機密資料攔截保護",
+        "自動偵測 API Key / JWT / 私鑰 / 信用卡號，攔截不寫入歷史紀錄",
+        ext.clipboard_secret_guard_enabled,
+        Act::Ext(ExtAct::ToggleClipSecretGuard),
+    );
+    l.switch(
+        "偵測機密後 60 秒自動清空系統剪貼簿",
+        "啟用後若剪貼簿仍為該筆機密，60 秒後自動清空以防誤貼",
+        ext.clipboard_secret_auto_clear,
+        Act::Ext(ExtAct::ToggleClipSecretAutoClear),
+    );
+    l.field(
+        "新增剪貼簿忽略來源程式",
+        "內建已忽略 KeePass / 1Password / Bitwarden 等，可自訂額外程式（按 Enter 加入）",
+        Field::ClipIgnoreExe,
+        "vault.exe",
+    );
+    for exe in &ext.clipboard_ignore_exes {
+        l.button(exe, "複製來源來自此程式時略過不記", "移除", Act::Ext(ExtAct::RemoveClipIgnoreExe(exe.clone())));
+    }
+
+    l.section("可選項開關（即時字幕進階與會議）");
+    l.switch(
+        "字幕雙軌混入麥克風收音",
+        "建議配戴耳機時開啟，避免喇叭回授嘯叫（預設關閉）",
+        ext.translate_mic_mix_enabled,
+        Act::Ext(ExtAct::ToggleTranslateMicMix),
+    );
+    l.switch(
+        "懸浮字幕同時顯示原文",
+        "關閉時僅顯示譯文，讓畫面更精簡",
+        ext.translate_show_original,
+        Act::Ext(ExtAct::ToggleTranslateShowOriginal),
+    );
+    l.choose(
+        "懸浮字幕字級",
+        &format!("目前 {} px", ext.translate_font_size),
+        &[
+            ("縮小".to_string(), false, Act::Ext(ExtAct::StepTranslateFontSize(-2))),
+            ("放大".to_string(), false, Act::Ext(ExtAct::StepTranslateFontSize(2))),
+        ],
+    );
+    l.choose(
+        "懸浮字幕底色透明度",
+        &format!("目前 {}", ext.translate_bg_opacity),
+        &[
+            ("更透明".to_string(), false, Act::Ext(ExtAct::StepTranslateOpacity(-20))),
+            ("更不透明".to_string(), false, Act::Ext(ExtAct::StepTranslateOpacity(20))),
+        ],
+    );
+    l.switch(
+        "行事曆會議連結一鍵入會膠囊",
+        "自動偵測 Meet / Zoom / Teams / Webex 連結並顯示入會按鈕",
+        ext.meeting_join_capsule_enabled,
+        Act::Ext(ExtAct::ToggleMeetingJoinCapsule),
+    );
+
+    l.section("可選項開關（護眼提醒與情境配置檔）");
+    l.switch(
+        "20-20-20 護眼與久坐提醒",
+        "遊戲／全螢幕／勿擾時自動順延，絕不打斷（預設關閉）",
+        ext.eye_care_enabled,
+        Act::Ext(ExtAct::ToggleEyeCare),
+    );
+    l.choose(
+        "護眼提醒間隔",
+        &format!("目前每 {} 分鐘提醒一次", ext.eye_care_interval_mins),
+        &[
+            ("-5 分".to_string(), false, Act::Ext(ExtAct::StepEyeCareInterval(-5))),
+            ("+5 分".to_string(), false, Act::Ext(ExtAct::StepEyeCareInterval(5))),
+        ],
+    );
+    l.switch(
+        "依螢幕數量自動切換工作列配置檔",
+        "外接／拔除螢幕時自動套用對應情境設定（預設關閉）",
+        ext.auto_profile_switch_enabled,
+        Act::Ext(ExtAct::ToggleAutoProfileSwitch),
+    );
+    l.field(
+        "儲存目前工作列為情境配置檔",
+        "輸入名稱後按 Enter 或點擊下方按鈕儲存至 profiles/",
+        Field::ProfileName,
+        "office-dual",
+    );
+    l.button(
+        "立即儲存目前配置檔",
+        &format!("可用區網卡：{} 張", ext.transfer_available_ips.len()),
+        "儲存配置檔",
+        Act::Ext(ExtAct::SaveProfileNow),
+    );
+    for prof in &ext.saved_profiles {
+        l.choose(
+            prof,
+            &format!(
+                "已儲存配置檔{}{}",
+                if ext.profile_single_screen == *prof { " [單螢幕]" } else { "" },
+                if ext.profile_multi_screen == *prof { " [多螢幕]" } else { "" },
+            ),
+            &[
+                ("套用".to_string(), false, Act::Ext(ExtAct::LoadProfile(prof.clone()))),
+                ("單螢幕".to_string(), ext.profile_single_screen == *prof, Act::Ext(ExtAct::BindProfileToTopology(prof.clone(), false))),
+                ("多螢幕".to_string(), ext.profile_multi_screen == *prof, Act::Ext(ExtAct::BindProfileToTopology(prof.clone(), true))),
+                ("刪除".to_string(), false, Act::Ext(ExtAct::DeleteProfile(prof.clone()))),
+            ],
+        );
+    }
+
+    l.section("v3.9.0 新增可選項開關");
+    l.switch("剪貼簿一鍵 AI 摘要／翻譯", "於剪貼簿預覽區顯示 AI 按鈕（按需呼叫 Gemini）", ext.clipboard_ai_assist_enabled, Act::Ext(ExtAct::ToggleClipAiAssist));
+    l.switch("工作階段時間軸日誌", "完成待辦與計時自動寫入今日 Markdown 工作回顧", ext.worklog_enabled, Act::Ext(ExtAct::ToggleWorklog));
+    l.button("匯出今日工作回顧", "複製今日 Markdown 工作誌至剪貼簿", "複製", Act::Ext(ExtAct::ExportTodayWorklog));
+    l.switch("會議前 3 分鐘提醒", "從行事曆偵測即將開始的會議並提前膠囊提示", ext.meeting_pre_alert_enabled, Act::Ext(ExtAct::ToggleMeetingPreAlert));
+    l.switch("新視窗自動指派副螢幕", "依規則自動將新開啟程式移至指定螢幕", ext.app_monitor_rules_enabled, Act::Ext(ExtAct::ToggleAppMonitorRules));
+    l.switch("迷你專輯封面懸浮角標", "播放音樂時顯示可拖曳置頂封面小窗", ext.mini_media_corner_enabled, Act::Ext(ExtAct::ToggleMiniMediaCorner));
+    l.switch("麥克風靜音紅點浮窗", "置頂顯示麥克風狀態，點擊一鍵靜音／開啟", ext.mic_indicator_enabled, Act::Ext(ExtAct::ToggleMicIndicator));
+    l.switch("耳機電量低於 20% 主動提醒", "藍牙耳機電量跨低門檻時膠囊提醒一次", ext.headset_low_battery_alert_enabled, Act::Ext(ExtAct::ToggleHeadsetLowBatteryAlert));
+    l.switch("快傳收檔依副檔名自動分類", "自動分流至 Images / Docs / Archives / Media", ext.transfer_auto_classify_ext, Act::Ext(ExtAct::ToggleTransferAutoClassify));
+    l.switch("快傳完成播放系統提示音", "傳輸成功時呼叫 Windows 原生提示音", ext.transfer_sound_enabled, Act::Ext(ExtAct::ToggleTransferSound));
+    l.switch("網路斷線／恢復自動膠囊提醒", "僅在連線狀態切換瞬間提示，零輪詢", ext.network_drop_alert_enabled, Act::Ext(ExtAct::ToggleNetworkDropAlert));
+    l.switch("依時間自動切換深淺色主題", &format!("亮色 {:02}:00 ／ 深色 {:02}:00", ext.auto_theme_light_hour, ext.auto_theme_dark_hour), ext.auto_theme_schedule_enabled, Act::Ext(ExtAct::ToggleAutoThemeSchedule));
+    l.choose(
+        "自動主題時段微調",
+        &format!("目前亮色 {:02}:00、深色 {:02}:00", ext.auto_theme_light_hour, ext.auto_theme_dark_hour),
+        &[
+            ("亮色-1h".to_string(), false, Act::Ext(ExtAct::StepAutoThemeHour(true, -1))),
+            ("亮色+1h".to_string(), false, Act::Ext(ExtAct::StepAutoThemeHour(true, 1))),
+            ("深色-1h".to_string(), false, Act::Ext(ExtAct::StepAutoThemeHour(false, -1))),
+            ("深色+1h".to_string(), false, Act::Ext(ExtAct::StepAutoThemeHour(false, 1))),
+        ],
+    );
+    l.switch("低電量（<20%）自動降耗模式", "電池低於 20% 自動簡化毛玻璃，插電自動恢復", ext.low_battery_saver_enabled, Act::Ext(ExtAct::ToggleLowBatterySaver));
+    l.switch("台灣農曆／節日倒數膠囊", "離線顯示農曆日期與最近節日倒數", ext.tw_holiday_capsule_enabled, Act::Ext(ExtAct::ToggleTwHolidayCapsule));
+    l.switch("插拔電源提示目前智慧省電模式", "切換 AC/DC 時於膠囊顯示目前 EPP 模式", ext.power_change_toast_enabled, Act::Ext(ExtAct::TogglePowerChangeToast));
+    l.choose(
+        "設定／便利貼／佈局一鍵打包備份",
+        "匯出單檔 veyntic-backup.json（嚴格排除 secrets.bin 金鑰）",
+        &[
+            ("匯出備份".to_string(), false, Act::Ext(ExtAct::ExportBackupBundle)),
+            ("還原備份".to_string(), false, Act::Ext(ExtAct::ImportBackupBundle)),
+        ],
+    );
+
+    l.section("快速收件匣與取色器");
+    l.field(
+        "快速收件匣筆記（Markdown）",
+        "輸入文字按 Enter 立即附加至 Documents\\Veyntic-Inbox.md",
+        Field::InboxNote,
+        "記下待辦或靈感…",
+    );
+    let fmt_lbl = match ext.picker_color_format {
+        1 => "RGB",
+        2 => "HSL",
+        3 => "OKLCH",
+        _ => "HEX",
+    };
+    l.button(
+        "取色器預設複製格式",
+        &format!("目前：{fmt_lbl}（HEX / RGB / HSL / OKLCH）"),
+        "切換格式",
+        Act::Ext(ExtAct::CycleColorFormat),
+    );
+}
+
+fn help(l: &mut List) {
+    let ext = &l.ui.st.ext;
+    l.section("快捷鍵速查表");
+    l.note("• Alt + Space：開啟全域懸浮指令面板（指令、定時提醒 10m 關火、qr 文字、算式、note 記筆記）");
+    l.note("• Ctrl + Shift + M：切換麥克風靜音｜Ctrl + Alt + B：Boss Key 一鍵隱身／還原｜Ctrl + Alt + J：滑鼠跳下一螢幕");
+    l.note("• Win + V：開啟剪貼簿歷史（支援 AI 摘要翻譯、QR 浮窗、智慧合併、轉換與 FIFO 貼上佇列）");
+    l.note("• 工作列滾輪：直接微調系統音量 2%｜Shift + 滾輪：上一首／下一首");
+    l.note("• 截圖釘選浮窗：左鍵拖曳移動｜滾輪縮放｜Ctrl+滾輪調透明度｜雙擊或右鍵關閉");
+    l.note("• 檔案暫存架：將檔案拖進主面板「工具」分頁即可暫存，支援批改名、全傳與拖出");
+
+    l.section("網路延遲與公網 IP 單次診斷（按需觸發）");
+    l.choose(
+        "按需網路檢測",
+        "公網 IP 按鈕將對 api.ipify.org 發送單次 HTTPS 請求",
+        &[
+            ("區網延遲測速".to_string(), false, Act::Ext(ExtAct::RunLatencyCheck)),
+            ("查詢公網 IP".to_string(), false, Act::Ext(ExtAct::FetchPublicIpOnce)),
+        ],
+    );
+    if !ext.latency_report.is_empty() {
+        l.note(&format!("延遲：{}", ext.latency_report));
+    }
+    if !ext.public_ip_report.is_empty() {
+        l.note(&format!("公網 IP：{}", ext.public_ip_report));
+    }
+
+    l.section("唯讀系統健康診斷");
+    l.choose(
+        "即時檢測系統環境",
+        "僅讀取本機狀態，絕不輸出金鑰或修改系統設定",
+        &[
+            ("重新掃描".to_string(), false, Act::Ext(ExtAct::RefreshDiagnostics)),
+            ("複製報告".to_string(), false, Act::Ext(ExtAct::CopyDiagnostics)),
+        ],
+    );
+    if !ext.diagnostics_report.is_empty() {
+        for line in ext.diagnostics_report.lines() {
+            l.note(line);
+        }
+    } else {
+        l.note("點擊「重新掃描」以檢視 DPI、螢幕數、OCR 可用性與網卡狀態。");
+    }
 }
 
 fn about(l: &mut List) {
     let st = l.ui.st;
-    let cfg = &st.cfg;
+    let ext = &st.ext;
     l.section(smooth_core::APP);
-    let u = &st.update;
-    let title = format!("{} {}", tr("Version"), Version::own());
-    let last = || u.looked.map_or(String::new(), |t| tr("looked at {}").replace("{}", &st.clock(minutes(t))));
-    match (&u.stage, u.newer()) {
-        (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, tr("Fetching the new version"), 0.0)),
-        (_, Some(r)) => l.button(&title, &tr("Smooth {} is here").replace("{}", &r.version.to_string()), tr("See what is new"), Act::Open(What::Update)),
-        (Stage::Looking, _) => drop(l.row(&title, tr("Looking for a new version…"), 0.0)),
-        (Stage::Failed(e), _) => l.button(&title, e, tr("Look again"), Act::LookForUpdate),
-        (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
-        (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
-    }
-    l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
+    let title = format!("{} v{}", smooth_core::APP, veyntic_ext::EXT_VERSION);
+    let has_new = ext.update_available_ver.is_some();
+    let label = if ext.update_downloading {
+        "下載中…"
+    } else if ext.update_checking {
+        "檢查中…"
+    } else if has_new {
+        "立即更新"
+    } else {
+        "檢查更新"
+    };
+    let act = if has_new {
+        Act::Ext(ExtAct::ApplyUpdate)
+    } else {
+        Act::Ext(ExtAct::CheckUpdate)
+    };
+    l.button(&title, &ext.update_status, label, act);
+    l.switch(
+        "啟動時自動檢查更新",
+        "延遲 8 秒於背景檢查 v3_rust 通道新版（SHA-256 校驗）",
+        ext.update_auto_check,
+        Act::Ext(ExtAct::ToggleAutoUpdate),
+    );
     l.note("Veyntic 為自由開源軟體（GNU GPLv3），基於開源專案 fursonek/smooth 深度擴充整合。完整修改後原始碼公開於 https://github.com/charile201806/veyntic-smooth。本專案與 Microsoft 無關。");
     l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
 }

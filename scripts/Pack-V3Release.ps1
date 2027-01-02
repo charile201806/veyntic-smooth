@@ -12,7 +12,7 @@
 param(
     [string]$Version = "",
     [string]$ReleaseBaseUrl = "https://github.com/charile201806/veyntic-smooth/releases/download",
-    [string]$Changelog = "Veyntic v3.8.1：修復電腦透過 LocalSend 傳送檔案／文字給 iPhone／Android 失敗（補齊 WinHTTP 自簽憑證 EKU WRONG_USAGE 旗標與 TLS 1.2/1.3、90 秒確認逾時）；全新改版跨裝置快傳為「先選檔案／照片／打好文字／貼上剪貼簿，再點選目標裝置一鍵傳送」直覺兩步驟流程。"
+    [string]$Changelog = "Veyntic v3.9.0：一次落地 38 項高可行性桌面效率與系統擴充功能（自然語言定時提醒、重複待辦與子任務、剪貼簿 AI 摘要／翻譯、離線 QR 浮窗、OCR 表格偵測轉 MD/CSV、簡報聚光燈與螢幕畫筆、純 Rust 白噪音、迷你封面／麥克風紅點／倒數角標、寬螢幕三分五分、Boss Key、跨螢幕游標跳躍、快傳依副檔名分類、Web Drop 深淺色 PWA、圖片壓縮 KB 與九宮格切圖、台灣農曆倒數、設定 Undo 與一鍵備份），並補完 3 處核心接線、修復 5 項深度 BUG 與清零全部編譯警告。"
 )
 
 $ErrorActionPreference = "Stop"

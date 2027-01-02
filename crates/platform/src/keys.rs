@@ -22,6 +22,14 @@ pub enum Key {
     Search,
     /// Win+V: what was copied.
     Clips,
+    /// #1 Alt+Space: 全域懸浮指令面板
+    Palette,
+    /// #23 Ctrl+Shift+M: 切換麥克風靜音
+    MicMute,
+    /// #13 Ctrl+Alt+B: Boss Key 一鍵隱身／還原
+    BossKey,
+    /// #14 Ctrl+Alt+J: 滑鼠指標跳至下一台螢幕中央
+    JumpCursor,
     /// Ctrl+Win+V: the volume of each app, and where the sound goes.
     Sound,
     /// Alt+Tab pressed; true goes backwards.
@@ -45,6 +53,10 @@ pub static WIN: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
+pub static PALETTE: AtomicBool = AtomicBool::new(false);
+pub static MIC_MUTE_KEY: AtomicBool = AtomicBool::new(true);
+pub static BOSS_KEY: AtomicBool = AtomicBool::new(true);
+pub static JUMP_CURSOR_KEY: AtomicBool = AtomicBool::new(true);
 pub static NOTES: AtomicBool = AtomicBool::new(false);
 /// Whether anybody wants to know of `Key::Language`: 1 for another language, 2 also for another way to write the same one.
 pub static LANGUAGE: AtomicU8 = AtomicU8::new(0);
@@ -127,6 +139,10 @@ struct On {
     alt_tab: bool,
     volume: bool,
     clips: bool,
+    palette: bool,
+    mic_mute: bool,
+    boss_key: bool,
+    jump_cursor: bool,
     notes: bool,
     switching: bool,
     /// Windows refuses the keys we would slip in. Some games see to that, even while they are minimised. Then the only
@@ -284,6 +300,29 @@ impl Machine {
             self.alt_kept = true;
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::Switch(self.shift)) };
         }
+        // #1 全域懸浮指令面板：純 Alt+Space（不影響 Alt+Tab 與 Ctrl+Alt+Space）
+        if v == VK_SPACE && self.alt && !self.win && !self.shift && on.palette {
+            let ctrl = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
+            if !ctrl {
+                self.alt_kept = true;
+                return Verdict { swallow: true, mask: down && !was, key: (down && !was).then_some(Key::Palette) };
+            }
+        }
+        let ctrl_held = self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize];
+        // #23 Ctrl+Shift+M：切換麥克風靜音
+        if v == VK_M && ctrl_held && self.shift && !self.alt && !self.win && on.mic_mute {
+            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::MicMute) };
+        }
+        // #13 Ctrl+Alt+B：Boss Key 一鍵隱身／還原
+        if v == VK_B && ctrl_held && self.alt && !self.shift && !self.win && on.boss_key {
+            self.alt_kept = true;
+            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::BossKey) };
+        }
+        // #14 Ctrl+Alt+J：滑鼠指標跳躍至下一台螢幕中央
+        if v == VK_J && ctrl_held && self.alt && !self.shift && !self.win && on.jump_cursor {
+            self.alt_kept = true;
+            return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::JumpCursor) };
+        }
         // Ctrl+Esc is the standard Windows fallback for Start; Ctrl+Shift+Esc stays Task Manager.
         if (on.win || on.win_only) && v == VK_ESCAPE && !self.win && !self.alt && !self.shift && (self.down[VK_LCONTROL.0 as usize] || self.down[VK_RCONTROL.0 as usize]) {
             return Verdict { swallow: true, mask: false, key: (down && !was).then_some(Key::Win) };
@@ -437,6 +476,10 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     alt_tab: ALT_TAB.load(Relaxed),
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
+                    palette: PALETTE.load(Relaxed),
+                    mic_mute: MIC_MUTE_KEY.load(Relaxed),
+                    boss_key: BOSS_KEY.load(Relaxed),
+                    jump_cursor: JUMP_CURSOR_KEY.load(Relaxed),
                     notes: NOTES.load(Relaxed),
                     switching: SWITCHING.load(Relaxed),
                     deaf: false,
@@ -534,7 +577,7 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win_only: false, win: true, alt_tab: true, volume: true, clips: true, notes: true, switching: false, deaf: false };
+    const ALL: On = On { win_only: false, win: true, alt_tab: true, volume: true, clips: true, palette: false, mic_mute: false, boss_key: false, jump_cursor: false, notes: true, switching: false, deaf: false };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on, 0, false)).collect()
     }
@@ -571,7 +614,7 @@ mod tests {
     }
     #[test]
     fn game_mode_keeps_win_combinations_native() {
-        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, deaf: false };
+        let on = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, palette: false, mic_mute: false, boss_key: false, jump_cursor: false, notes: false, switching: false, deaf: false };
         for win in [LWIN, VK_RWIN.0] {
             let press = [(win, true), (win, false)];
             assert_eq!(run(&mut Machine::default(), &on, &press)[1], Verdict { swallow: false, mask: true, key: Some(Key::Win) });
@@ -618,9 +661,31 @@ mod tests {
         assert_eq!(at(VK_E.0, true, 20_000), Verdict::default(), "nobody holds it for that long");
     }
     #[test]
+    fn alt_space_opens_palette_only_when_enabled() {
+        let on = On { palette: true, ..ALL };
+        let v = run(&mut Machine::default(), &on, &[(ALT, true), (VK_SPACE.0, true), (VK_SPACE.0, false), (ALT, false)]);
+        assert_eq!(v[1], Verdict { swallow: true, mask: true, key: Some(Key::Palette) });
+        let off = On { palette: false, ..ALL };
+        let v2 = run(&mut Machine::default(), &off, &[(ALT, true), (VK_SPACE.0, true), (VK_SPACE.0, false), (ALT, false)]);
+        assert_eq!(v2[1], Verdict::default());
+    }
+    #[test]
+    fn mic_mute_boss_key_and_jump_cursor_shortcuts() {
+        let on = On { mic_mute: true, boss_key: true, jump_cursor: true, ..ALL };
+        let ctrl = VK_LCONTROL.0;
+        let shift = VK_LSHIFT.0;
+        let alt = VK_LMENU.0;
+        let v1 = run(&mut Machine::default(), &on, &[(ctrl, true), (shift, true), (VK_M.0, true), (VK_M.0, false)]);
+        assert_eq!(v1[2].key, Some(Key::MicMute));
+        let v2 = run(&mut Machine::default(), &on, &[(ctrl, true), (alt, true), (VK_B.0, true), (VK_B.0, false)]);
+        assert_eq!(v2[2].key, Some(Key::BossKey));
+        let v3 = run(&mut Machine::default(), &on, &[(ctrl, true), (alt, true), (VK_J.0, true), (VK_J.0, false)]);
+        assert_eq!(v3[2].key, Some(Key::JumpCursor));
+    }
+    #[test]
     fn game_switcher_works_with_or_without_start() {
         for win_only in [false, true] {
-            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, notes: false, switching: false, deaf: false };
+            let on = On { win_only, win: false, alt_tab: true, volume: false, clips: false, palette: false, mic_mute: false, boss_key: false, jump_cursor: false, notes: false, switching: false, deaf: false };
             let mut m = Machine::default();
             let start = run(&mut m, &on, &[(ALT, true), (TAB, true)]);
             assert_eq!(start[1], Verdict { swallow: true, mask: false, key: Some(Key::Switch(false)) });
@@ -838,7 +903,7 @@ mod tests {
         assert_eq!(v[2], Verdict { swallow: true, ..Default::default() }, "holding the key does not repeat");
         assert!(v[3].swallow && !v[4].swallow);
         // During a game too, where only Win alone is ours.
-        let game = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, notes: false, switching: false, deaf: false };
+        let game = On { win_only: true, win: false, alt_tab: false, volume: false, clips: false, palette: false, mic_mute: false, boss_key: false, jump_cursor: false, notes: false, switching: false, deaf: false };
         let v = run(&mut Machine::default(), &game, &[(CTRL, true), (ESC, true), (ESC, false), (CTRL, false)]);
         assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::Win) });
         assert!(v[2].swallow && !v[3].swallow);

@@ -379,9 +379,13 @@ impl Strip {
 impl Drop for Strip {
     fn drop(&mut self) {
         let h = self.hwnd;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
         ask(move || {
             unsafe { SHAppBarMessage(ABM_REMOVE, &mut data(crate::util::hwnd(h))) };
+            let _ = tx.send(());
         });
+        // 等待 Explorer 在 DestroyWindow(show) 前完成 ABM_REMOVE，避免殘留幽靈 AppBar 保留帶
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
     }
 }
 

@@ -131,6 +131,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     }
     let mut v = vec![];
     let comma = smooth_platform::util::decimal_comma();
+    if let Some((shown, copy_val)) = calc::convert(q) {
+        v.push(hit(&shown, q, IconRef::Glyph(g::CALC), "換算結果", Act::Copy(copy_val), 1010));
+    }
     if let Some(x) = calc::eval(q, comma, smooth_platform::util::thousand_points()) {
         let s = calc::show(x, comma);
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));

@@ -25,12 +25,12 @@ use windows::Win32::System::Variant::VARIANT;
 
 use super::webdrop::build_unique_incoming_path;
 
-/// ISO BMFF 容器中常見的 HEIC / HEIF 品牌標記（`ftyp` major brand）
-const HEIF_BRANDS: &[&[u8; 4]] = &[
-    b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis", b"hevm", b"hevs",
+/// ISO BMFF 容器中明確屬於 HEIC / HEIF 影像的品牌標記（不含通用容器 `mif1`/`msf1`）
+const HEIC_EXACT_BRANDS: &[&[u8; 4]] = &[
+    b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs",
 ];
 
-/// 判斷檔案副檔名或 ISO BMFF 標頭是否為 HEIC / HEIF 影像。
+/// 判斷檔案副檔名或 ISO BMFF 標頭是否為 HEIC / HEIF 影像（排除 major brand 為 `mif1`/`msf1` 的 AVIF）。
 pub fn is_heic_file(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         if ext.eq_ignore_ascii_case("heic")
@@ -39,19 +39,43 @@ pub fn is_heic_file(path: &Path) -> bool {
         {
             return true;
         }
+        if ext.eq_ignore_ascii_case("avif") {
+            return false;
+        }
     }
 
-    // 即使檔名不含副檔名或遭更名，仍檢查前 16 位元組是否為 ISO BMFF `ftyp` HEIF 標頭
+    // 檢查前 64 位元組的 ISO BMFF `ftyp` box：通用 `mif1`/`msf1` 須掃描 compatible brands 排除 AVIF
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let mut header = [0u8; 16];
+    let mut header = [0u8; 64];
     let Ok(n) = f.read(&mut header) else {
         return false;
     };
     if n >= 12 && &header[4..8] == b"ftyp" {
-        let brand = &header[8..12];
-        return HEIF_BRANDS.iter().any(|b| b.as_slice() == brand);
+        let major = &header[8..12];
+        if HEIC_EXACT_BRANDS.iter().any(|b| b.as_slice() == major) {
+            return true;
+        }
+        if major == b"avif" || major == b"avis" {
+            return false;
+        }
+        if major == b"mif1" || major == b"msf1" {
+            let box_len = (u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize).min(n);
+            let mut has_heic = false;
+            let mut off = 16usize;
+            while off + 4 <= box_len {
+                let compat = &header[off..off + 4];
+                if compat == b"avif" || compat == b"avis" {
+                    return false;
+                }
+                if HEIC_EXACT_BRANDS.iter().any(|b| b.as_slice() == compat) {
+                    has_heic = true;
+                }
+                off += 4;
+            }
+            return has_heic;
+        }
     }
     false
 }
@@ -372,6 +396,27 @@ mod tests {
         let (final_path, converted) = maybe_convert_incoming_heic_to_jpg(heic.clone(), &dir, false);
         assert!(!converted);
         assert_eq!(final_path, heic);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mif1_avif_is_not_misdetected_as_heic() {
+        let dir = temp_test_dir("avif_guard");
+        let avif = dir.join("photo.bin");
+        // ftyp box length=24, major='mif1', minor=0, compat='avif'
+        let mut data = vec![0u8; 24];
+        data[0..4].copy_from_slice(&24u32.to_be_bytes());
+        data[4..8].copy_from_slice(b"ftyp");
+        data[8..12].copy_from_slice(b"mif1");
+        data[16..20].copy_from_slice(b"avif");
+        fs::write(&avif, &data).unwrap();
+        assert!(!is_heic_file(&avif));
+
+        let heic_mif1 = dir.join("photo_heic.bin");
+        data[16..20].copy_from_slice(b"heic");
+        fs::write(&heic_mif1, &data).unwrap();
+        assert!(is_heic_file(&heic_mif1));
 
         let _ = fs::remove_dir_all(&dir);
     }
